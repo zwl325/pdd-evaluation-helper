@@ -105,7 +105,9 @@ async function main() {
       assert.equal(s.batch.stopReason, 'daily_report_limit');
       assert.equal(s.batch.summary.pending, 1);
       assert.equal(s.batch.summary.reported, 0);
-      assert.equal(s.stats.uncertain, 1);
+      assert.equal(s.stats.uncertain, special ? 0 : 1);
+      const recent = await page.evaluate(() => window.PDDEvaluationHelper.readUnconditionalReportDiagnostics());
+      assert.deepEqual(recent.attempts.map(row => row.status), special ? ['submitted_unverified'] : []);
       assert.equal(s.batch.records.find(rec => rec.attemptId)?.status, 'submitted_unverified');
     });
   }

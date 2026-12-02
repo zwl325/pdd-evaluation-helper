@@ -52,7 +52,10 @@ test('终态成功用于无条件举报有文字评价', async page => {
   });
   assert.equal((await run(page, { n: 1 }, true)).reported, 1);
   const s = await state(page);
-  assert.equal(s.journal.attempts[0].strategy, 'unconditional');
+  const recent = await page.evaluate(() => window.PDDEvaluationHelper.readUnconditionalReportDiagnostics());
+  assert.equal(recent.attempts[0].strategy, 'unconditional');
+  assert.equal(recent.attempts[0].evidence, 'record_report_accepted');
+  assert.equal(s.journal.attempts.length, 0);
   assert.deepEqual(s.queries.map(q => q.star), [1]);
 });
 test('页面已有终态且无本机历史时跳过，继续下一条达到目标', async page => {

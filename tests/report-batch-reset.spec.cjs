@@ -171,7 +171,7 @@ test('本次未知后继续完成，再次运行重置批次并处理新评价�
   assert.equal(observation.attemptId, s.journal.attempts[0].id);
   assert.equal(observation.stage, 'reconcile');
   const text = await panel(page).locator('#report-inspection').innerText();
-  assert.match(text, /本次待核验0条；跳过历史待核验1条/);
+  assert.match(text, /本次待核验0条。\s*跳过历史待核验1条/);
   assert.doesNotMatch(text, /停止原因/);
   assert.equal(await panel(page).locator('#report-inspection').getAttribute('data-tone'), 'info');
 });
@@ -282,12 +282,15 @@ test('无成功证据的新提交仍不计成功，导出有限DOM诊断且保�
   assert.deepEqual(exported.journal.attempts[0].submissionDiagnostics, longTermDiagnostics);
   assert.deepEqual(exported.batch.records[0].submissionDiagnostics, d);
 });
-test('无条件举报遇到同一旧未知也只跳过该条，完成当前目标', async page => {
+test('无条件举报以平台可用入口处理同一旧未知，保持共享台账原样', async page => {
   await seed(page, [0]);
+  const before = (await state(page)).journal;
   assert.equal((await run(page, { n: 2 }, true)).reported, 2);
   const s = await state(page);
-  assert.equal(s.batch.summary.skippedPending, 1);
-  assert.ok(s.submissions.every(r => r.star === 1 && r.order !== s.records[0].order));
+  assert.equal(s.batch.summary.skippedPending, 0);
+  assert.ok(s.submissions.every(r => r.star === 1));
+  assert.equal(s.submissions[0].order, s.records[0].order);
+  assert.deepEqual(s.journal, before);
   assert.deepEqual(s.queries.map(q => q.star), [1]);
 });
 test('从其他后台页跳转后也按本次商品运行，不继承旧停止状态', async page => {

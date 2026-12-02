@@ -68,14 +68,18 @@ test('无条件举报正文不限，目标2在1星完成即停止', 'report', as
   assert.deepEqual(s.queries.map(q => q.star), [1]);
   assert.equal(s.submissions[0].order, s.records[0].order);
   assert.ok(s.batch.records.every(rec => rec.star === 1));
-  assert.equal(s.journal.attempts[0].content, '商品质量有问题');
-  assert.equal(s.journal.attempts[0].strategy, 'unconditional');
+  const recent = await page.evaluate(() => window.PDDEvaluationHelper.readUnconditionalReportDiagnostics());
+  assert.equal(recent.attempts[0].content, '商品质量有问题');
+  assert.equal(recent.attempts[0].strategy, 'unconditional');
+  assert.equal(s.journal.attempts.length, 0);
 });
-test('无条件举报留空按1星到3星处理全部正文', 'report', async page => {
+test('小店无条件留空目标为30，遍历1至3星后可不足30', 'report', async page => {
   assert.equal((await run(page, {}, true)).reported, 8);
   const s = await state(page);
   assert.deepEqual(s.queries.map(q => q.star), [1, 2, 3]);
   assert.equal(s.batch.stopReason, 'stars_exhausted');
+  assert.equal(s.batch.target, 30);
+  assert.equal(s.batch.params.n, null);
   assert.deepEqual([...new Set(s.submissions.map(rec => rec.star))], [1, 2, 3]);
 });
 test('无条件举报数量超过全部低星总数时正常完成1至3星', 'report', async page => {
@@ -92,7 +96,7 @@ test('无条件举报沿用指定商品并跨星级处理', 'report', async page
   assert.ok(s.visits.some(visit => visit.page === 2));
   assert.deepEqual(s.queries.map(q => q.star), [1, 2]);
 });
-test('普通已举报历史在特殊模式中仍跳过，不重复提交', 'report', async page => {
+test('无条件举报跳过页面已举报记录', 'report', async page => {
   await run(page, { n: 1 });
   const result = await run(page, {}, true);
   assert.equal(result.reported, 7);
@@ -102,8 +106,10 @@ test('特殊模式有文字评价取得记录级受理证据', 'report', async p
   await page.evaluate(() => { window.sim.acceptanceScenario = 'header'; });
   assert.equal((await run(page, { n: 1 }, true)).reported, 1);
   const s = await state(page);
-  assert.equal(s.journal.attempts[0].evidence, 'record_report_accepted');
-  assert.equal(s.journal.attempts[0].content, '商品质量有问题');
+  const recent = await page.evaluate(() => window.PDDEvaluationHelper.readUnconditionalReportDiagnostics());
+  assert.equal(recent.attempts[0].evidence, 'record_report_accepted');
+  assert.equal(recent.attempts[0].content, '商品质量有问题');
+  assert.equal(s.journal.attempts.length, 0);
 });
 test('特殊模式仍核验弹框全文不符时零提交', 'report', async page => {
   await page.goto('https://mms.pinduoduo.com/goods/evaluation/index?mode=modal-content');
@@ -111,7 +117,7 @@ test('特殊模式仍核验弹框全文不符时零提交', 'report', async page
   assert.equal((await run(page, { n: 1 }, true)).code, 'REPORT_MODAL_CONTENT_MISMATCH');
   assert.equal((await state(page)).submissions.length, 0);
 });
-test('特殊模式待核验有文字评价恢复时保留原文且不重发', 'report', async page => {
+test('无条件跨批依平台状态跳过已处理，旧排错记录保持原文及结果', 'report', async page => {
   await page.evaluate(() => {
     window.sim.acceptanceScenario = 'body';
     window.sim.records.slice(1).forEach(record => { record.reported = true; });
@@ -130,9 +136,60 @@ test('特殊模式待核验有文字评价恢复时保留原文且不重发', 'r
   assert.equal((await run(page, { n: 1 }, true)).reported, 1);
   const s = await state(page);
   assert.equal(s.submissions.length, 2);
-  assert.equal(s.batch.records[0].status, 'skipped_previously_reported');
+  assert.equal(s.batch.records[0].status, 'skipped_already_reported');
   assert.equal(s.stats.uncertain, 0);
-  assert.notEqual(s.journal.attempts[0].reportText, reportCopy, '旧尝试保留实际旧文案，编辑文案不阻止核验');
+  const recent = await page.evaluate(() => window.PDDEvaluationHelper.readUnconditionalReportDiagnostics());
+  assert.equal(recent.attempts[0].status, 'submitted_unverified');
+  assert.notEqual(recent.attempts[0].reportText, reportCopy);
+  assert.equal(recent.attempts[1].reportText, reportCopy);
+});
+test('旧无条件接口留空以30次确认为目标，待核验会使提交达到31次', 'large', async page => {
+  await page.evaluate(() => {
+    window.sim.pageSize = 40;
+    window.sim.acceptanceScenario = 'header';
+    window.sim.records[0].acceptanceScenario = 'body';
+    window.renderFixture();
+  });
+  const result = await page.evaluate(() => window.PDDEvaluationHelper.startOneStarReportBatch({}));
+  const s = await state(page);
+  assert.equal(result.reported, 30);
+  assert.equal(result.pending, 1);
+  assert.equal(s.submissions.length, 31);
+  assert.equal(new Set(s.submissions.map(row => row.order)).size, 31);
+  assert.deepEqual(s.queries.map(q => q.star), [1]);
+  assert.equal(result.batch.stopReason, 'target_reached');
+});
+test('无条件当前批次取得迟到的同一记录级证据后计成功', 'report', async page => {
+  await page.evaluate(() => {
+    const [first, second] = window.sim.records;
+    first.acceptanceScenario = 'delayed';
+    first.lateMs = 1540;
+    second.acceptanceScenario = 'body';
+    window.sim.records = [first, second];
+    window.renderFixture();
+  });
+  const result = await run(page, { n: 1 }, true);
+  const s = await state(page);
+  assert.equal(result.reported, 1);
+  assert.equal(result.batch.records[0].confirmedLater, true);
+  assert.equal(s.submissions.filter(row => row.order === s.records[0].order).length, 1);
+  assert.deepEqual(s.queries.map(q => q.star), [1]);
+});
+test('导航后的无条件默认30，保留输入框空值供普通入口遍历', 'nav-empty-n', async page => {
+  await page.addInitScript({ content: `document.addEventListener('DOMContentLoaded', () => {
+    window.sim.records = window.sim.records.slice(0, 1);
+    window.renderFixture();
+    ${source}
+  }, { once: true });` });
+  await panel(page).locator('#mode-report').click();
+  await panel(page).locator('#report-unconditional').click();
+  await page.waitForFunction(() => window.PDDEvaluationHelper?.readReportBatch()?.phase === 'completed', null, { timeout: 60000 });
+  assert.equal((await state(page)).batch.target, 30);
+  assert.equal(await panel(page).locator('#report-n').inputValue(), '');
+  await panel(page).locator('#report-run-once').click();
+  await page.waitForFunction(() => window.PDDEvaluationHelper?.readReportBatch()?.strategy === 'template' &&
+    window.PDDEvaluationHelper.readReportBatch().phase === 'completed', null, { timeout: 60000 });
+  assert.equal((await state(page)).batch.target, null);
 });
 test('无条件举报遇到其他星级未知历史时按顺序新增1星', 'report', async page => {
   await page.evaluate(() => {
@@ -301,7 +358,7 @@ async function main() {
   try {
     for (const item of selected) {
       const fixture = fs.readFileSync(path.join(__dirname,
-        `${item.mode === 'report' ? 'report' : 'batch'}-fixture.html`), 'utf8');
+        `${item.mode === 'reply' ? 'batch' : 'report'}-fixture.html`), 'utf8');
       const context = await browser.newContext({ viewport: { width: 1180, height: 900 } });
       await context.route('**/*', route => route.request().isNavigationRequest()
         ? route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: fixture }) : route.abort());
@@ -309,7 +366,9 @@ async function main() {
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       try {
-        await page.goto('https://mms.pinduoduo.com/goods/evaluation/index?mode=normal');
+        const url = item.mode === 'nav-empty-n' ? 'https://mms.pinduoduo.com/home/'
+          : 'https://mms.pinduoduo.com/goods/evaluation/index?mode=' + (item.mode === 'large' ? 'large' : 'normal');
+        await page.goto(url);
         await page.addScriptTag({ content: source });
         await item.fn(page, context);
         assert.deepEqual(errors, []);

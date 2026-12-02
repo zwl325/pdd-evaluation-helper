@@ -280,7 +280,7 @@ test('举报长期台账接近原生配额仍可迁移并逐条防重，刷新�
     localStorage.setItem(paddingKey, 'x'.repeat(5 * 1024 * 1024 - occupied - paddingKey.length - 32));
     let nativeError;
     try { localStorage.setItem(key, old + ' '.repeat(64)); } catch (error) { nativeError = error.name; }
-    const run = await h.startUnconditionalReportBatch({ n: 1 });
+    const run = await h.startReportBatch({ n: 1 });
     const journal = h.readReportJournal();
     return { nativeError, entries, legacy: journal.attempts.slice(0, 2),
       lastStatus: journal.attempts.at(-1).status, marker: JSON.parse(localStorage.getItem(key)),
@@ -316,7 +316,9 @@ test('举报长期台账接近原生配额仍可迁移并逐条防重，刷新�
         return nativeSet.call(this, name, value);
       };
       try {
-        const run = await h.startUnconditionalReportBatch({ n: 1 });
+        window.sim.records[2].content = '该用户未填写文字评价';
+        window.renderFixture();
+        const run = await h.startReportBatch({ n: 1 });
         return { viewIsolated, skipped: run.batch.records.slice(0, 2).map(row => row.status),
           submissions: window.sim.submissions.map(row => row.order), expectedOrder: window.sim.records[2].order,
           stats: h.readReportStats() };
@@ -346,11 +348,11 @@ test('举报迁移中途失败保留旧台账，重试后完整迁移且无重�
       if (this.name === 'attempts' && row.entry.id === 'legacy-1') throw new Error('simulated migration abort');
       return nativeAdd.apply(this, arguments);
     };
-    const failed = await h.startUnconditionalReportBatch({ n: 1 }).catch(error => error.code);
+    const failed = await h.startReportBatch({ n: 1 }).catch(error => error.code);
     IDBObjectStore.prototype.add = nativeAdd;
     const unchanged = localStorage.getItem(key) === legacy;
     const before = window.sim.submissions.length;
-    const resumed = await h.startUnconditionalReportBatch({ n: 1 });
+    const resumed = await h.startReportBatch({ n: 1 });
     return { failed, unchanged, before, reported: resumed.reported, stats: h.readReportStats(),
       sameLegacy: JSON.stringify(h.readReportJournal().attempts.slice(0, 2)) === JSON.stringify(entries) };
   });
@@ -376,7 +378,7 @@ for (const cancel of [false, true]) {
         };
         const failed = await h.startUnconditionalReportBatch({ n: 1 }).catch(error => error.code);
         IDBObjectStore.prototype.add = nativeAdd;
-        const attempts = (await h.refreshReportJournal()).attempts.length;
+        const attempts = (await h.readUnconditionalReportDiagnostics()).attempts.length;
         const before = window.sim.submissions.length;
         document.querySelectorAll('[data-testid="beast-core-modal-inner"]').forEach(node => node.remove());
         const resumed = await h.startUnconditionalReportBatch({ n: 1 });
@@ -387,7 +389,7 @@ for (const cancel of [false, true]) {
     });
 }
 
-test('举报点击后数据库结果拒写，重新打开仍保留待核验且跳过该条', 'report', async (page, context) => {
+test('无条件点击后结果拒写保留独立待核验，新批次根据页面入口可再次提交', 'report', async (page, context) => {
   const first = await page.evaluate(async () => {
     const h = window.PDDEvaluationHelper;
     const nativePut = IDBObjectStore.prototype.put;
@@ -398,10 +400,13 @@ test('举报点击后数据库结果拒写，重新打开仍保留待核验且�
     };
     try {
       const error = await h.startUnconditionalReportBatch({ n: 1 }).catch(error => error.code);
-      return { error, submissions: window.sim.submissions.length, stats: h.readReportStats() };
+      const { attempts } = await h.readUnconditionalReportDiagnostics();
+      return { error, submissions: window.sim.submissions.length, attempts: attempts.map(row => row.status),
+        order: window.sim.submissions[0].order, stats: h.readReportStats() };
     } finally { IDBObjectStore.prototype.put = nativePut; }
   });
-  assert.deepEqual(first, { error: 'STORAGE_UNAVAILABLE', submissions: 1, stats: { confirmed: 0, uncertain: 1 } });
+  assert.deepEqual(first, { error: 'STORAGE_UNAVAILABLE', submissions: 1, attempts: ['submitting'], order: first.order,
+    stats: { confirmed: 0, uncertain: 0 } });
   const reopened = await context.newPage();
   try {
     await reopened.goto(page.url());
@@ -409,12 +414,66 @@ test('举报点击后数据库结果拒写，重新打开仍保留待核验且�
     const next = await reopened.evaluate(async () => {
       const h = window.PDDEvaluationHelper;
       const run = await h.startUnconditionalReportBatch({ n: 1 });
-      return { skipped: run.batch.records[0].status, reported: run.reported,
-        stats: h.readReportStats(), orders: window.sim.submissions.map(row => row.order), nextOrder: window.sim.records[1].order };
+      const { attempts } = await h.readUnconditionalReportDiagnostics();
+      return { reported: run.reported, attempts: attempts.map(row => row.status), stats: h.readReportStats(),
+        orders: window.sim.submissions.map(row => row.order) };
     });
-    assert.deepEqual(next, { skipped: 'skipped_pending_history', reported: 1,
-      stats: { confirmed: 1, uncertain: 1 }, orders: [next.nextOrder], nextOrder: next.nextOrder });
+    assert.deepEqual(next, { reported: 1, attempts: ['submitting', 'confirmed'], orders: [first.order],
+      stats: { confirmed: 0, uncertain: 0 } });
   } finally { await reopened.close(); }
+});
+
+test('无条件排错记录严格过滤72小时，维护只删除过期新记录并保留旧共享台账', 'report', async page => {
+  const check = await page.evaluate(async () => {
+    const h = window.PDDEvaluationHelper;
+    const ordinary = await h.startReportBatch({ n: 1 });
+    const sharedBefore = h.readReportJournal();
+    await h.startUnconditionalReportBatch({ n: 1 });
+    const recent = await h.readUnconditionalReportDiagnostics();
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('pdd-evaluation-helper:unconditional-report-diagnostics');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const run = (stores, mode, operation) => new Promise((resolve, reject) => {
+      const tx = db.transaction(stores, mode);
+      const request = operation(tx);
+      tx.oncomplete = () => resolve(request?.result);
+      tx.onabort = () => reject(tx.error);
+    });
+    const persisted = () => run(['attempts'], 'readonly', tx => tx.objectStore('attempts').getAll());
+    const [row] = await persisted();
+    const now = Date.now;
+    try {
+      const before = now();
+      await run(['attempts'], 'readwrite', tx => tx.objectStore('attempts').put({ ...row, id: 'expired', expiresAt: before }));
+      const filtered = await h.readUnconditionalReportDiagnostics();
+      const beforePrune = (await persisted()).map(item => item.id);
+      await run(['attempts'], 'readwrite', tx => tx.objectStore('attempts').put({ ...row, id: 'fresh',
+        expiresAt: row.expiresAt + 10000, entry: { ...row.entry, id: 'fresh' } }));
+      Date.now = () => row.expiresAt;
+      window.fixtureClockRestore = () => { Date.now = now; };
+      const after = await h.readUnconditionalReportDiagnostics();
+      return { recent: recent.attempts.length, filtered: filtered.attempts.map(item => item.id), first: row.id,
+        beforePrune, after: after.attempts.map(item => item.id), afterPrune: (await persisted()).map(item => item.id),
+        batchExpired: after.batch === null, ordinary: ordinary.batch.id,
+        ordinaryBatchId: h.readReportBatch()?.id,
+        ordinaryBatchStrategy: h.readReportBatch()?.strategy,
+        sharedUnchanged: JSON.stringify(h.readReportJournal()) === JSON.stringify(sharedBefore) };
+    } finally { db.close(); }
+  });
+  assert.deepEqual(check, { recent: 1, filtered: [check.first], first: check.first, beforePrune: [check.first, 'expired'].sort(),
+    after: ['fresh'], afterPrune: ['fresh'], batchExpired: true, sharedUnchanged: true,
+    ordinary: check.ordinary, ordinaryBatchId: check.ordinary, ordinaryBatchStrategy: 'template' });
+  try {
+    const [download] = await Promise.all([page.waitForEvent('download'),
+      page.evaluate(() => window.PDDEvaluationHelper.exportReportLedger())]);
+    const data = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
+    assert.equal(data.batch.id, check.ordinary);
+    assert.equal(data.batch.strategy, 'template');
+    assert.equal(data.unconditional.batch, null);
+    assert.deepEqual(data.unconditional.attempts.map(row => row.id), ['fresh']);
+  } finally { await page.evaluate(() => window.fixtureClockRestore()); }
 });
 
 test('坏JSON文案可显式保存修复且不修改业务历史', 'report', async page => {
