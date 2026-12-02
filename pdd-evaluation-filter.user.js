@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDD评价筛选助手
 // @namespace    urn:local:pdd:evaluation-helper
-// @version      2026-12-02.2
+// @version      2026-12-02.3
 // @description  PDD自动筛选回复与差评举报，支持成功计数、无条件按星级举报、可编辑文案、台账及可拖拽折叠面板。
 // @author       zwl325
 // @homepageURL  https://github.com/zwl325/pdd-evaluation-helper
@@ -21,9 +21,11 @@
   // 单文件便于安装；模块只通过明确接口协作。后续业务模块可复用 DOM / Wait。
   // 定位依据：原点击清单（2026-10-12）及举报定位元素.txt（2026-10-14），非实时DOM。
   const Config = Object.freeze({
-    version: '2026-12-02.2',
+    version: '2026-12-02.3',
     channel: 'public',
     branch: 'main',
+    publicScriptUrl: 'https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.user.js',
+    publicReleaseUrl: 'https://github.com/zwl325/pdd-evaluation-helper/releases/latest',
     baseVersion: '2026-10-16.1',
     host: 'mms.pinduoduo.com',
     rootSelector: '#mf-mms-goods-container',
@@ -4182,7 +4184,7 @@
     }
     function beginDrag(event) {
       if (event.button !== 0 || !event.isPrimary ||
-          event.composedPath().some(node => node instanceof Element && node.matches('button, input, summary'))) return;
+          event.composedPath().some(node => node instanceof Element && node.matches('a, button, input, summary'))) return;
       const rect = host.getBoundingClientRect();
       drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top };
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -4332,7 +4334,10 @@
             background: #fff5f4; border-bottom: 1px solid #f2dedc; cursor: grab; touch-action: none; user-select: none; }
           header:active, #minibar:active { cursor: grabbing; }
           strong { font-size: 14px; font-weight: 700; }
-          .version { display: block; font-size: 11px; color: #737c8c; }
+          .version-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; font-size: 11px; }
+          .version { color: #737c8c; white-space: nowrap; }
+          .version-row a { color: #b32c22; cursor: pointer; white-space: nowrap; }
+          .version-row a:focus-visible { outline: 2px solid #e02e24; outline-offset: 2px; }
           .window-tools { display: flex; gap: 4px; }
           .window-tools button { font-size: 11px; padding: 4px 6px; }
           section[data-mode="minimized"] { width: min(208px, calc(100vw - 24px)); }
@@ -4377,7 +4382,17 @@
         </style>
         <section aria-label="PDD评价助手">
           <header id="drag-handle" title="拖动标题栏移动面板">
-            <div><strong id="panel-title">PDD 自动筛选回复</strong><span class="version">${Config.version} · ${Config.channel === 'internal' ? '内部测试' : '公开版'}</span></div>
+            <div>
+              <strong id="panel-title">PDD 自动筛选回复</strong>
+              <div class="version-row">
+                <span class="version">${Config.version} · ${Config.channel === 'internal' ? '内部测试' : '公开版'}</span>
+                ${Config.channel === 'public' ? `
+                  <a href="${Config.publicScriptUrl}" target="_blank" rel="noopener noreferrer"
+                    title="在新标签页打开，交由 Tampermonkey 确认">更新脚本</a>
+                  <a href="${Config.publicReleaseUrl}" target="_blank" rel="noopener noreferrer"
+                    title="打开 GitHub 最新正式发布页">备用下载</a>` : ''}
+              </div>
+            </div>
             <div class="window-tools">
               <button id="collapse" type="button" aria-controls="body report-body mode-switch" aria-expanded="true">收起</button>
               <button id="minimize" type="button" aria-label="最小化控制面板">最小化</button>

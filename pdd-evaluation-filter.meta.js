@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDD评价筛选助手
 // @namespace    urn:local:pdd:evaluation-helper
-// @version      2026-12-02.2
+// @version      2026-12-02.3
 // @description  PDD自动筛选回复与差评举报，支持成功计数、无条件按星级举报、可编辑文案、台账及可拖拽折叠面板。
 // @author       zwl325
 // @homepageURL  https://github.com/zwl325/pdd-evaluation-helper
