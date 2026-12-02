@@ -105,7 +105,7 @@
         </div>
       </div>`).join('') || '<div>暂无数据</div>';
     document.querySelector('#results').innerHTML = `<div data-testid="beast-core-table">${rows}</div>
-      <ul data-testid="beast-core-pagination"><li class="PGT_totalText">共有 ${records.length} 条</li>
+      <ul data-testid="beast-core-pagination" data-status="beast-core-pagination-${s.pageSize}-${s.page}"><li class="PGT_totalText">共有 ${records.length} 条</li>
       <li data-testid="beast-core-pagination-prev" class="${s.page === 1 ? 'PGT_disabled' : ''}">上一页</li>
       ${Array.from({ length: pages }, (_, i) => `<li class="${i + 1 === s.page ? 'PGT_pagerItemActive' : ''}">${i + 1}</li>`).join('')}
       <li data-testid="beast-core-pagination-next" class="${s.page === pages ? 'PGT_disabled' : ''}">下一页</li></ul>`;
@@ -252,8 +252,8 @@
           if (mode === 'reason-daily-limit-flash') setTimeout(() => alert.remove(), 25);
           return;
         }
-        if (s.acceptanceScenario) {
-          const scenario = s.acceptanceScenario;
+        const scenario = rec.acceptanceScenario ?? s.acceptanceScenario;
+        if (scenario) {
           if (scenario !== 'keep-modal') modal.remove();
           s.keepReported = true;
           const target = scenario === 'other-row' ? s.records.find(value => value.order !== rec.order) : rec;
@@ -270,7 +270,7 @@
           if (scenario === 'delayed') {
             target.acceptedText = '';
             window.renderFixture();
-            setTimeout(() => { target.acceptedText = '已举报，待审核'; window.renderFixture(); }, 450);
+            setTimeout(() => { target.acceptedText = '已举报，待审核'; window.renderFixture(); }, rec.lateMs ?? 450);
           }
           if (scenario === 'failed') {
             document.querySelector('#toast').setAttribute('role', 'alert');

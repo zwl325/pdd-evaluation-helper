@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -30,3 +32,50 @@ jobs:
         run: node tests/local-update.spec.cjs
       - name: Verify query observer forwarding and reinstallation
         run: node tests/query-observer.spec.cjs
+      - name: Verify public main Raw bytes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'zwl325/pdd-evaluation-helper'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          export GIT_TERMINAL_PROMPT=0
+          files=(pdd-evaluation-filter.user.js pdd-evaluation-filter.meta.js)
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          for file in "${files[@]}"; do
+            git cat-file blob "$GITHUB_SHA:$file" > "$tmp/$file.expected"
+          done
+          main_tip() {
+            timeout 8s git ls-remote --exit-code https://github.com/zwl325/pdd-evaluation-helper.git refs/heads/main | cut -f1
+          }
+          for attempt in {1..8}; do
+            if tip=$(main_tip) && [[ -n "$tip" ]]; then
+              if [[ "$tip" != "$GITHUB_SHA" ]]; then
+                echo "main moved to $tip; skipping Raw verification of $GITHUB_SHA."
+                exit 0
+              fi
+              matched=true
+              for file in "${files[@]}"; do
+                if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 8 \
+                    --output "$tmp/$file.raw" "https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/$file"; then
+                  printf 'Attempt %s: ' "$attempt"
+                  (cd "$tmp" && sha256sum "$file.raw" "$file.expected")
+                  cmp -s "$tmp/$file.raw" "$tmp/$file.expected" || matched=false
+                else
+                  matched=false
+                fi
+              done
+              if current=$(main_tip) && [[ -n "$current" ]]; then
+                if [[ "$current" != "$GITHUB_SHA" ]]; then
+                  echo "main moved to $current; skipping Raw verification of $GITHUB_SHA."
+                  exit 0
+                fi
+                if "$matched"; then
+                  echo "Both public Raw files match Git blobs at $GITHUB_SHA."
+                  exit 0
+                fi
+              fi
+            fi
+            if (( attempt < 8 )); then sleep 8; fi
+          done
+          echo "::error::Could not verify the two public Raw files against $GITHUB_SHA after 8 attempts."
+          exit 1

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PDD评价筛选助手
 // @namespace    urn:local:pdd:evaluation-helper
-// @version      2026-12-02.1
+// @version      2026-12-02.2
 // @description  PDD自动筛选回复与差评举报，支持成功计数、无条件按星级举报、可编辑文案、台账及可拖拽折叠面板。
 // @author       zwl325
 // @homepageURL  https://github.com/zwl325/pdd-evaluation-helper
@@ -21,7 +21,7 @@
   // 单文件便于安装；模块只通过明确接口协作。后续业务模块可复用 DOM / Wait。
   // 定位依据：原点击清单（2026-10-12）及举报定位元素.txt（2026-10-14），非实时DOM。
   const Config = Object.freeze({
-    version: '2026-12-02.1',
+    version: '2026-12-02.2',
     channel: 'public',
     branch: 'main',
     baseVersion: '2026-10-16.1',
@@ -55,6 +55,10 @@
     reportJournalKey: 'pdd-evaluation-helper:reports:v1',
     reportDatabase: 'pdd-evaluation-helper:reports',
     reportBatchKey: 'pdd-evaluation-helper:last-report-batch:v1',
+    unconditionalBatchKey: 'pdd-evaluation-helper:last-unconditional-report-batch:v1',
+    unconditionalReportDatabase: 'pdd-evaluation-helper:unconditional-report-diagnostics',
+    unconditionalReportTarget: 30,
+    historicalReportPages: 3,
     templatesKey: 'pdd-evaluation-helper:templates:v1',
     lockName: 'pdd-evaluation-helper:batch:v1',
     reportStars: Object.freeze(['1星', '2星', '3星']),
@@ -992,7 +996,7 @@
 
   const IndexedJournal = (() => {
     const migrated = 'indexedDB';
-    function open(name, storeOptions, unavailable, version = 1) {
+    function open(name, storeOptions, unavailable, version = 1, expiryIndex = false) {
       let connection;
       function database() {
         if (!connection) {
@@ -1001,7 +1005,8 @@
             let blocked = false;
             request.onupgradeneeded = event => {
               if (event.oldVersion === 0) {
-                request.result.createObjectStore('attempts', storeOptions);
+                const attempts = request.result.createObjectStore('attempts', storeOptions);
+                if (expiryIndex) attempts.createIndex('expiry', 'expiresAt');
                 request.result.createObjectStore('metadata');
               }
             };
@@ -1080,7 +1085,7 @@
       }
       const setState = value => transact(['metadata'], 'readwrite', transaction =>
         [transaction.objectStore('metadata').put(value, 'legacyMigration')]);
-      return Object.freeze({ state, view, change, prepare });
+      return Object.freeze({ state, view, change, prepare, transact });
     }
     return Object.freeze({ open, migrated });
   })();
@@ -2612,7 +2617,6 @@
         }
         last = fresh;
         save(last.data.processed ? 'already_processed' : 'ready', true);
-        ReportLedger.saveBatch(batch);
         if (!last.data.processed) {
           // 最后读取、核验与点击在同一同步片段完成；调用者await恢复后不再点击旧引用。
           options.guard?.();
@@ -2948,6 +2952,62 @@
       diagnostics, successMessages });
   })();
 
+  async function reconcileAttempts(batch, options, observed, uncertain, writeEntries, rememberInconclusive = true) {
+    if (!uncertain.length) return [];
+    const byId = new Map(uncertain.map(entry => [entry.id, entry]));
+    let signature;
+    const observations = await Wait.until(() => {
+      if (ReviewDOM.busy()) { signature = undefined; return false; }
+      const values = uncertain.map(entry => ({ id: entry.id,
+        reading: ReportDOM.submissionState({ ...entry, content: entry.content ?? Config.reportContent }) }));
+      const current = JSON.stringify(values.map(({ id, reading }) =>
+        ({ id, reading: ReportDOM.evidenceSignature(reading) })));
+      if (current !== signature) { signature = current; return false; }
+      return values;
+    }, { ...options, description: '核验同一评价的举报受理或成功状态' });
+    options.guard();
+    const recovered = [];
+    const changes = [];
+    for (const { id, reading } of observations) {
+      const entry = structuredClone(byId.get(id));
+      const diagnostic = { ...reading, stage: 'reconcile', observedAt: new Date().toISOString() };
+      let validText = false;
+      try { Templates.validate('report', entry.reportText); validText = true; } catch { /* 未知文案不自动恢复。 */ }
+      if (!['record_report_accepted', 'record_report_rejected'].includes(reading.evidence) || !validText ||
+          entry.reason !== Config.reportReason || ![1, 2, 3].includes(entry.star)) {
+        const recent = batch.reconciliationObservations ||= [];
+        recent.push({ attemptId: id, ...diagnostic });
+        if (recent.length > 50) recent.shift();
+        continue;
+      }
+      // 只有业务状态改变才写回，且保留原提交诊断。
+      changes.push(entry);
+      entry.reconciliationDiagnostics = diagnostic;
+      ReportAttempts.update(entry, reading.evidence === 'record_report_rejected' ? 'submitted_unverified' : 'confirmed', reading.evidence);
+      entry.verification = { source: 'current_record_status', statusText: reading.status.text };
+      recovered.push({ ...entry, attemptId: entry.id, content: entry.content ?? Config.reportContent, recovered: true });
+    }
+    await writeEntries(changes);
+    for (const entry of rememberInconclusive ? uncertain : changes) observed.add(entry.id);
+    return recovered;
+  }
+
+  const ReportAttempts = (() => {
+    const pending = entry => ['submitting', 'submitted_unverified'].includes(entry.status);
+    function create(rec, batch) {
+      return { id: crypto.randomUUID(), key: rec.key, shop: rec.shop, order: rec.order,
+        goodsId: rec.goodsId, time: rec.time, star: rec.star, day: batch.day, status: 'submitting',
+        content: rec.content, strategy: batch.strategy, reportText: rec.reportText,
+        reason: Config.reportReason, at: new Date().toISOString(), history: [] };
+    }
+    function update(entry, status, evidence) {
+      entry.history = [...(entry.history || []), { status: entry.status, at: entry.at, evidence: entry.evidence }];
+      Object.assign(entry, { status, evidence, at: new Date().toISOString() });
+      if (evidence === 'record_report_rejected') entry.outcome = 'rejected';
+    }
+    return Object.freeze({ pending, create, update });
+  })();
+
   const ReportLedger = (() => {
     const statuses = ['submitting', 'submitted_unverified', 'confirmed', 'not_submitted_user_verified'];
     const day = () => {
@@ -2962,7 +3022,7 @@
     let totals;
     let revision;
     let batchSnapshot;
-    const pending = entry => ['submitting', 'submitted_unverified'].includes(entry.status);
+    const { pending } = ReportAttempts;
     const invalid = () => new HelperError('INVALID_REPORT_JOURNAL', '举报台账格式异常，未开始提交。');
     const store = IndexedJournal.open(Config.reportDatabase, { keyPath: 'sequence', autoIncrement: true }, cause =>
       new HelperError('STORAGE_UNAVAILABLE', '举报防重台账无法访问，操作停止。', { cause }), 2);
@@ -3060,10 +3120,8 @@
       if ([...(byKey.get(rec.key)?.values() || [])].some(entry => entry.status !== 'not_submitted_user_verified')) {
         throw new HelperError('REPORT_ALREADY_SUBMITTED', '当前身份已有举报提交，未重复发送。');
       }
-      const entry = { id: crypto.randomUUID(), key: rec.key, shop: rec.shop, order: rec.order,
-        goodsId: rec.goodsId, time: rec.time, star: rec.star, day: day(), status: 'submitting',
-        content: rec.content, strategy: batch.strategy, reportText: rec.reportText,
-        reason: Config.reportReason, at: new Date().toISOString(), history: [] };
+      const entry = ReportAttempts.create(rec, batch);
+      entry.day = day();
       const written = await store.change(attempts => [attempts.add({ entry })]);
       cache({ sequence: written.results[0], entry });
       revision = written.revision;
@@ -3095,10 +3153,7 @@
     }
     async function update(rec, status, evidence = '') {
       const entry = editable(rec.attemptId, 'REPORT_JOURNAL_CHANGED', '举报提交台账变化，需人工核验。');
-      entry.history = [...(entry.history || []),
-        { status: entry.status, at: entry.at, evidence: entry.evidence }];
-      Object.assign(entry, { status, evidence, at: new Date().toISOString() });
-      if (evidence === 'record_report_rejected') entry.outcome = 'rejected';
+      ReportAttempts.update(entry, status, evidence);
       if (rec.submissionDiagnostics) entry.submissionDiagnostics = rec.submissionDiagnostics;
       if (rec.entryDiagnostics) entry.entryDiagnostics = rec.entryDiagnostics;
       await writeEntries([entry]);
@@ -3113,11 +3168,14 @@
     const lastBatch = () => batchSnapshot || Ledger.read(sessionStorage, Config.reportBatchKey, null);
     async function exportData() {
       const data = await refreshView();
+      const unconditional = await ReportDiagnostics.read().catch(error => ({
+        error: { code: error.code || error.name, message: error.message },
+      }));
       const blob = new Blob([JSON.stringify({ mode: 'report', exportedAt: new Date().toISOString(),
         build: { version: Config.version, channel: Config.channel, branch: Config.branch, baseVersion: Config.baseVersion },
         runtime: Actions.status(), page: { url: location.href, readyState: document.readyState },
-        startupDOM: ReviewDOM.startupState(Config.reportStars), stats: stats(data), batch: lastBatch(),
-        journal: data }, null, 2)], { type: 'application/json' });
+        startupDOM: ReviewDOM.startupState(Config.reportStars), stats: stats(data), batch: lastReportBatch(),
+        journal: data, unconditional }, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -3150,55 +3208,15 @@
       const visibleKeys = new Set(ReviewDOM.pageRecords('').map(entry => entry.key));
       const uncertain = [...visibleKeys].flatMap(key => [...(byKey.get(key)?.values() || [])])
         .filter(entry => !observed.has(entry.id) && pending(entry) && entry.outcome !== 'rejected');
-      if (!uncertain.length) return [];
-      let signature;
-      const observations = await Wait.until(() => {
-        if (ReviewDOM.busy()) { signature = undefined; return false; }
-        const values = uncertain.map(entry => ({ id: entry.id,
-          reading: ReportDOM.submissionState({ ...entry, content: entry.content ?? Config.reportContent }) }));
-        const current = JSON.stringify(values.map(({ id, reading }) =>
-          ({ id, reading: ReportDOM.evidenceSignature(reading) })));
-        if (current !== signature) { signature = current; return false; }
-        return values;
-      }, { ...options, description: '核验同一评价的举报受理或成功状态' });
-      options.guard();
-      const recovered = [];
-      const changes = [];
-      for (const { id, reading } of observations) {
-        const entry = editable(id, 'REPORT_JOURNAL_CHANGED', '核验期间举报台账变化，已停止。');
-        const diagnostic = { ...reading, stage: 'reconcile', observedAt: new Date().toISOString() };
-        let validText = false;
-        try { Templates.validate('report', entry.reportText); validText = true; } catch { /* 未知文案不自动恢复。 */ }
-        if (!['record_report_accepted', 'record_report_rejected'].includes(reading.evidence) || !validText ||
-            entry.reason !== Config.reportReason || ![1, 2, 3].includes(entry.star)) {
-          const recent = batch.reconciliationObservations ||= [];
-          recent.push({ attemptId: id, ...diagnostic });
-          if (recent.length > 50) recent.shift();
-          continue;
-        }
-        // 只有业务状态改变才写回，且保留原提交诊断。
-        changes.push(entry);
-        entry.reconciliationDiagnostics = diagnostic;
-        entry.history = [...(entry.history || []),
-          { status: entry.status, at: entry.at, evidence: entry.evidence }];
-        Object.assign(entry, { status: reading.evidence === 'record_report_rejected' ? 'submitted_unverified' : 'confirmed',
-          evidence: reading.evidence,
-          at: new Date().toISOString(), verification: { source: 'current_record_status',
-            statusText: reading.status.text } });
-        if (reading.evidence === 'record_report_rejected') entry.outcome = 'rejected';
-        recovered.push({ ...entry, attemptId: entry.id, content: entry.content ?? Config.reportContent, recovered: true });
-      }
-      await writeEntries(changes);
-      for (const entry of uncertain) observed.add(entry.id);
-      return recovered;
+      return reconcileAttempts(batch, options, observed, uncertain, writeEntries);
     }
     return Object.freeze({ day, journal, stats, previous, prepare, refreshView, reserve, release, update,
       saveBatch, persistBatch, lastBatch, exportData, resolve, reconcile });
   })();
 
   const Execution = (() => {
-    function attach(batch, options, report = false) {
-      const save = () => report ? ReportLedger.saveBatch(batch) : Ledger.saveBatch(batch);
+    function attach(batch, options, report = false, recorder = ReportLedger) {
+      const save = () => report ? recorder.saveBatch(batch) : Ledger.saveBatch(batch);
       batch.build = { channel: Config.channel, branch: Config.branch, baseVersion: Config.baseVersion };
       batch.timing = options.timing;
       batch.events = [];
@@ -3243,8 +3261,126 @@
     return Object.freeze({ attach });
   })();
 
+  const ReportDiagnostics = (() => {
+    const retentionMs = 72 * 60 * 60 * 1000;
+    const store = IndexedJournal.open(Config.unconditionalReportDatabase, { keyPath: 'id' }, cause =>
+      new HelperError('STORAGE_UNAVAILABLE', '无条件举报排错记录无法访问，操作停止。', { cause }), 1, true);
+    let batchSnapshot;
+    let maintainedAt;
+    let maintaining;
+    const unexpired = batch => batch && Date.parse(batch.startedAt) + retentionMs > Date.now();
+
+    async function maintain() {
+      const now = Date.now();
+      if (maintainedAt !== undefined && now >= maintainedAt && now - maintainedAt < retentionMs) return;
+      if (!maintaining) {
+        maintaining = store.transact(['attempts', 'metadata'], 'readwrite', transaction => {
+          const attempts = transaction.objectStore('attempts');
+          const meta = transaction.objectStore('metadata');
+          const last = meta.get('lastCleanupAt');
+          last.onsuccess = () => {
+            if (now >= last.result && now - last.result < retentionMs) return;
+            const cursor = attempts.index('expiry').openKeyCursor(IDBKeyRange.upperBound(now));
+            cursor.onsuccess = () => {
+              const row = cursor.result;
+              if (row) {
+                attempts.delete(row.primaryKey);
+                row.continue();
+              } else meta.put(now, 'lastCleanupAt');
+            };
+          };
+          return [last];
+        }).then(([last]) => { maintainedAt = now >= last && now - last < retentionMs ? last : now; })
+          .finally(() => { maintaining = undefined; });
+      }
+      await maintaining;
+    }
+    function saveBatch(batch, record) {
+      BatchSnapshot.update(batch, record);
+      batchSnapshot = batch;
+    }
+    function persistBatch(batch) {
+      if (unexpired(batch)) BatchSnapshot.persist(Config.unconditionalBatchKey, batch);
+    }
+    function lastBatch() {
+      if (unexpired(batchSnapshot)) return batchSnapshot;
+      batchSnapshot = undefined;
+      const saved = Ledger.read(sessionStorage, Config.unconditionalBatchKey, null);
+      if (unexpired(saved)) return saved;
+      if (saved) {
+        try { sessionStorage.removeItem(Config.unconditionalBatchKey); } catch { /* 已从读取与导出过滤。 */ }
+      }
+      return null;
+    }
+    async function read() {
+      await maintain();
+      const [rows] = await store.transact(['attempts'], 'readonly', transaction => [transaction
+        .objectStore('attempts').index('expiry').getAll(IDBKeyRange.lowerBound(Date.now(), true))]);
+      return { retentionHours: 72, batch: lastBatch(), attempts: rows.map(row => row.entry) };
+    }
+    function forRun() {
+      const rows = new Map();
+      const keys = new Map();
+      const pendingKeys = new Set();
+      const write = (mode, operation) => store.transact(['attempts'], mode, transaction =>
+        operation(transaction.objectStore('attempts')));
+      async function reserve(rec, batch) {
+        const entry = ReportAttempts.create(rec, batch);
+        const row = { id: entry.id, expiresAt: Date.now() + retentionMs, entry };
+        await write('readwrite', attempts => [attempts.add(row)]);
+        rows.set(row.id, row);
+        keys.set(entry.key, row.id);
+        pendingKeys.add(entry.key);
+        rec.attemptId = row.id;
+        rec.status = 'submitting';
+      }
+      async function release(rec) {
+        await write('readwrite', attempts => [attempts.delete(rec.attemptId)]);
+        rows.delete(rec.attemptId);
+        keys.delete(rec.key);
+        pendingKeys.delete(rec.key);
+        delete rec.attemptId;
+      }
+      async function writeEntries(entries) {
+        if (!entries.length) return;
+        const changed = entries.map(entry => ({ ...rows.get(entry.id), entry }));
+        const retained = changed.filter(row => row.expiresAt > Date.now());
+        if (retained.length) await write('readwrite', attempts => retained.map(row => attempts.put(row)));
+        for (const row of changed) {
+          rows.set(row.id, row);
+          if (!ReportAttempts.pending(row.entry) || row.entry.outcome === 'rejected') pendingKeys.delete(row.entry.key);
+        }
+      }
+      async function update(rec, status, evidence) {
+        const entry = structuredClone(rows.get(rec.attemptId).entry);
+        ReportAttempts.update(entry, status, evidence);
+        if (rec.submissionDiagnostics) entry.submissionDiagnostics = rec.submissionDiagnostics;
+        if (rec.entryDiagnostics) entry.entryDiagnostics = rec.entryDiagnostics;
+        await writeEntries([entry]);
+        rec.status = status;
+        rec.evidence = evidence;
+      }
+      function reconcile(batch, options, observed) {
+        if (!pendingKeys.size) return [];
+        const visible = new Set(ReviewDOM.pageRecords('').map(rec => rec.key));
+        const uncertain = [...visible].filter(key => pendingKeys.has(key))
+          .map(key => rows.get(keys.get(key)).entry).filter(entry => !observed.has(entry.id));
+        return reconcileAttempts(batch, options, observed, uncertain, writeEntries, false);
+      }
+      return { prepare: maintain, reserve, release, update, reconcile, saveBatch, persistBatch };
+    }
+    return Object.freeze({ maintain, forRun, lastBatch, read });
+  })();
+
+  function lastReportBatch() {
+    const regular = ReportLedger.lastBatch();
+    const unconditional = ReportDiagnostics.lastBatch();
+    if (!regular || unconditional?.startedAt >= regular.startedAt) return unconditional;
+    return regular;
+  }
+
   const Reports = (() => {
-    async function submit(rec, batch, options) {
+    async function submit(rec, batch, options, recorder) {
       rec.reportText = batch.templates.reportText;
       options.guard();
       const entry = await ReportEntry.open(rec, batch, options);
@@ -3319,12 +3455,12 @@
           return button;
         };
         checkButton();
-        await ReportLedger.reserve(rec, batch);
+        await recorder.reserve(rec, batch);
         let button;
         try { button = checkButton(); }
         catch (error) {
           try {
-            await ReportLedger.release(rec);
+            await recorder.release(rec);
             rec.status = 'pending';
           } catch (cause) {
             if (error.code !== 'REPORT_DAILY_LIMIT_REACHED') throw cause;
@@ -3332,7 +3468,7 @@
           }
           throw error;
         }
-        ReportLedger.saveBatch(batch);
+        recorder.saveBatch(batch);
         submitted = true;
         armed = true;
         rec.entryDiagnostics.submissionClicked = true;
@@ -3348,9 +3484,9 @@
         }, { ...options, timeoutMs: Config.submissionTimeoutMs,
           description: '等待本次举报受理证据及弹框关闭' });
         options.guard();
-        await ReportLedger.update(rec, evidence === 'record_report_rejected' ? 'submitted_unverified' : 'confirmed', evidence);
+        await recorder.update(rec, evidence === 'record_report_rejected' ? 'submitted_unverified' : 'confirmed', evidence);
         if (evidence === 'record_report_rejected') rec.status = 'skipped_report_rejected';
-        ReportLedger.saveBatch(batch);
+        recorder.saveBatch(batch);
         Actions.update({ message: `本次成功举报${batch.summary.reported}/${batch.target ?? '全部'}条；已检查${batch.summary.checked}条。` });
         await Results.stable(options);
       } catch (error) {
@@ -3361,12 +3497,12 @@
             { ...(lastReading || ReportDOM.submissionState(rec, freshSuccess)),
               ...(limitReached ? { limit: error.details } : {}),
               waitError: { code: error.code || error.name, message: error.message } });
-          try { await ReportLedger.update(rec, 'submitted_unverified', error.code || error.message); }
+          try { await recorder.update(rec, 'submitted_unverified', error.code || error.message); }
           catch (cause) {
             if (!limitReached) throw cause;
             error.cause = cause;
           }
-          ReportLedger.saveBatch(batch);
+          recorder.saveBatch(batch);
           if (limitReached) throw error;
           throw Object.assign(new HelperError('REPORT_SUBMITTED_UNVERIFIED',
             '本条已发出一次举报但结果不明；未计成功，保留待核验且不重发。页面可操作时继续其他评价。'),
@@ -3382,16 +3518,69 @@
   })();
 
   const ReportWorkflow = (() => {
+    function historicalPage(batch) {
+      const page = ReviewDOM.page();
+      const groups = ReviewDOM.groups();
+      const rows = ReviewDOM.pageRecords(batch.shop);
+      const keys = rows.map(row => row.key);
+      const complete = page.size !== null && page.total !== null &&
+        groups.length === page.size && rows.length === groups.length &&
+        new Set(keys).size === keys.length;
+      const processed = complete && groups.every((group, index) => {
+        if (ReportDOM.stars(group) !== batch.star || batch.params.goodsId && rows[index].goodsId !== batch.params.goodsId) return false;
+        const entry = ReportEntry.inspect(group).data;
+        return entry.processed && entry.rowCount === 1 && entry.headerCount <= 1 && entry.regionCount <= 1;
+      });
+      return { number: page.number, total: page.total, size: page.size, keys, processed };
+    }
+    function historyScan(batch) {
+      const previousKeys = new Set();
+      const pageKeys = new Set();
+      let initial;
+      let streak = 0;
+      let last;
+      let onlyHistory;
+      function begin() {
+        if (initial) return;
+        initial = historicalPage(batch);
+        onlyHistory = initial.processed;
+        initial.unreadableRows = batch.unreadableRows;
+        for (const key of initial.keys) pageKeys.add(key);
+      }
+      function visit(rec) {
+        pageKeys.add(rec.key);
+        onlyHistory &&= rec.status === 'skipped_already_reported' && initial.keys.includes(rec.key);
+      }
+      function finish() {
+        const current = historicalPage(batch);
+        const unchanged = current.processed && current.number === initial.number && current.total === initial.total &&
+          batch.unreadableRows === initial.unreadableRows &&
+          current.size === initial.size && current.keys.length === initial.keys.length &&
+          current.keys.every((key, index) => key === initial.keys[index] && !previousKeys.has(key));
+        const consecutive = last && current.number === last.number + 1 && current.total === last.total && current.size === last.size;
+        streak = onlyHistory && unchanged ? (consecutive ? streak + 1 : 1) : 0;
+        last = current;
+        for (const key of current.keys) pageKeys.add(key);
+        for (const key of pageKeys) previousKeys.add(key);
+        pageKeys.clear();
+        initial = undefined;
+        return streak;
+      }
+      return { begin, visit, finish };
+    }
     async function execute(p, job, templates) {
       const options = job.options;
       const strategy = p.strategy || 'template';
+      const unconditional = strategy === 'unconditional';
+      const recorder = unconditional ? ReportDiagnostics.forRun() : ReportLedger;
       const starLabels = Config.reportStars;
-      const target = p.n ?? Infinity;
+      const effectiveTarget = p.n ?? (unconditional ? Config.unconditionalReportTarget : null);
+      const target = effectiveTarget ?? Infinity;
       const batch = { id: crypto.randomUUID(), version: Config.version, taskMode: 'report',
         startedAt: new Date().toISOString(), day: ReportLedger.day(), shop: '',
-        params: p, templates, strategy, target: p.n, star: 1, phase: 'querying', records: [], reconciled: [] };
-      ReportLedger.saveBatch(batch);
-      Actions.update({ tone: 'info', message: `已开始新批次：本次成功举报0/${p.n ?? '全部'}条，检查0条，跳过0条。` });
+        params: p, templates, strategy, target: effectiveTarget, star: 1, phase: 'querying', records: [], reconciled: [] };
+      recorder.saveBatch(batch);
+      Actions.update({ tone: 'info', message: `已开始新批次：本次成功举报0/${batch.target ?? '全部'}条，检查0条，跳过0条。` });
       const originalGuard = options.guard;
       let filterSignature;
       const limit = ReportDOM.watchDailyLimit();
@@ -3415,24 +3604,24 @@
       };
       options.guard = () => { options.guardContext(); limit.check(); };
       try {
-        const execution = Execution.attach(batch, options, true);
+        const execution = Execution.attach(batch, options, true, recorder);
         let pagePrepared = false;
-        await ReportLedger.prepare();
+        await recorder.prepare();
         options.guard();
         const observedHistory = new Set();
         const currentAttempts = new Map();
         const refreshHistory = async () => {
-          const recovered = await ReportLedger.reconcile(batch, options, observedHistory);
+          const recovered = await recorder.reconcile(batch, options, observedHistory);
           for (const entry of recovered) {
             const current = currentAttempts.get(entry.id);
             if (current && ['submitting', 'submitted_unverified'].includes(current.status)) {
               current.status = entry.outcome === 'rejected' ? 'skipped_report_rejected' : 'confirmed';
               current.evidence = entry.evidence;
               current.confirmedLater = true;
-              ReportLedger.saveBatch(batch, current);
+              recorder.saveBatch(batch, current);
             } else batch.reconciled.push({ id: entry.id, day: entry.day, key: entry.key });
           }
-          ReportLedger.saveBatch(batch); // 旧历史不计目标；本次尝试稍后确认仍计入本次。
+          recorder.saveBatch(batch); // 旧历史不计目标；本次尝试稍后确认仍计入本次。
         };
         let turns = 0;
         const turn = async direction => {
@@ -3464,7 +3653,7 @@
           await Wait.until(() => ReviewDOM.goods().value === p.goodsId, { ...options, description: '核验举报商品ID' });
           batch.star = Number(label[0]);
           batch.phase = 'querying';
-          ReportLedger.saveBatch(batch);
+          recorder.saveBatch(batch);
           execution.step('select_star', `选择并核验${label}`);
           await ReportDOM.selectStar(label, options);
           filterSignature = ReviewDOM.filterSignature();
@@ -3481,7 +3670,7 @@
           };
           await Results.query(clickQuery, options, true);
           batch.phase = 'reporting';
-          ReportLedger.saveBatch(batch);
+          recorder.saveBatch(batch);
           execution.step('reporting', `${label}查询完成，检查评价`);
           await refreshHistory();
         };
@@ -3496,14 +3685,22 @@
           await queryStar(label);
           await Results.stable(options);
           if (ReviewDOM.page().number !== 1) throw new HelperError('QUERY_PAGE_MISMATCH', '查询未返回第一页，已停止。');
+          const history = unconditional ? historyScan(batch) : null;
+          let historicalStopPage;
           while (batch.summary.reported < target) {
             options.guard();
             await Results.stable(options);
             await refreshHistory();
             if (batch.summary.reported >= target) break;
+            history?.begin();
             const current = Results.nextRecord(seen, batch);
             if (!current) {
-              if (!ReviewDOM.canTurn(ReviewDOM.page().next)) break;
+              const page = ReviewDOM.page();
+              if (!ReviewDOM.canTurn(page.next)) break;
+              if (history?.finish() >= Config.historicalReportPages) {
+                historicalStopPage = page.number;
+                break;
+              }
               if (!ReviewDOM.groups().length) throw new HelperError('INCONSISTENT_EMPTY_PAGE', '举报空页仍可翻页。');
               await turn('next');
               continue;
@@ -3518,9 +3715,9 @@
             const rec = { ...current, strategy, star: batch.star, rank: batch.records.length + 1, status: 'pending' };
             seen.add(rec.key);
             batch.records.push(rec);
-            ReportLedger.saveBatch(batch);
+            recorder.saveBatch(batch);
             Actions.update({ message: `${label}：正在检查第${rec.rank}条；成功举报${batch.summary.reported}/${batch.target ?? '全部'}条。` });
-            const prior = ReportLedger.previous(rec);
+            const prior = unconditional ? null : ReportLedger.previous(rec);
             if (prior?.outcome === 'rejected') rec.status = 'skipped_report_rejected';
             else if (prior && ['submitting', 'submitted_unverified'].includes(prior.status)) {
               rec.status = 'skipped_pending_history';
@@ -3528,7 +3725,7 @@
             } else if (prior?.status === 'confirmed') rec.status = 'skipped_previously_reported';
             else if (!ReportDOM.eligible(rec, strategy)) rec.status = 'skipped_non_template';
             else {
-              try { await Recovery.record(rec, options, true, current => Reports.submit(rec, batch, current)); }
+              try { await Recovery.record(rec, options, true, current => Reports.submit(rec, batch, current, recorder)); }
               catch (error) {
                 if (error.code !== 'REPORT_SUBMITTED_UNVERIFIED') throw error;
                 options.guard();
@@ -3540,28 +3737,33 @@
                 }
                 rec.error = { code: error.code, message: error.message };
                 await Results.stable(options);
-                Actions.update({ tone: 'info', message: '本条结果待核验，已保留记录且不会重复发送；继续处理下一条。' });
+                Actions.update({ tone: 'info', message: '本条结果待核验，本批不会重复发送；继续处理下一条。' });
               }
             }
+            history?.visit(rec);
             if (rec.attemptId) currentAttempts.set(rec.attemptId, rec);
-            ReportLedger.saveBatch(batch);
+            recorder.saveBatch(batch);
             Actions.update({ message: `${label}：成功举报${batch.summary.reported}/${batch.target ?? '全部'}条；检查${batch.summary.checked}条，跳过${batch.summary.skipped}条。` });
           }
           batch.starResults.push({ star: Number(label[0]), checked: batch.summary.checked - checkedBefore,
             reported: batch.summary.reported - reportedBefore,
-            state: batch.summary.reported >= target ? 'target_reached' : 'exhausted' });
-          ReportLedger.saveBatch(batch);
+            state: batch.summary.reported >= target ? 'target_reached' : historicalStopPage ? 'historical_pages' : 'exhausted',
+            ...(historicalStopPage ? { stoppedOnPage: historicalStopPage } : {}) });
+          recorder.saveBatch(batch);
           if (batch.summary.reported < target) {
-            execution.step('star_completed', `${label}已审核完毕，${label === starLabels.at(-1) ? '汇总本次结果' : '继续下一星级'}`);
+            const completion = historicalStopPage ? '连续3页均已处理，提前结束' : '已到末页';
+            execution.step('star_completed', `${label}${completion}，${label === starLabels.at(-1) ? '汇总本次结果' : '继续下一星级'}`);
           }
         }
         options.guard();
-        batch.stopReason = batch.summary.reported >= target ? 'target_reached' : 'stars_exhausted';
+        const earlyStars = batch.starResults.filter(result => result.state === 'historical_pages').map(result => `${result.star}星`);
+        batch.stopReason = batch.summary.reported >= target ? 'target_reached' : earlyStars.length ? 'historical_pages' : 'stars_exhausted';
         batch.phase = 'completed';
         batch.progress = { code: 'completed', label: '本批次已完成', updatedAt: new Date().toISOString() };
         batch.completedAt = new Date().toISOString();
-        ReportLedger.saveBatch(batch);
+        recorder.saveBatch(batch);
         const descriptions = { target_reached: '已达到本次成功举报目标',
+          historical_pages: '已结束所选星级扫描',
           stars_exhausted: '当前状态全部完成：1星、2星、3星结果已全部处理，暂无需要处理的评价' };
         const preparationFailed = BatchSnapshot.count(batch, 'skipped_pre_submit_failure');
         const entryFailed = BatchSnapshot.count(batch, 'skipped_report_entry_failure');
@@ -3569,12 +3771,13 @@
           descriptions.stars_exhausted = '已遍历所选星级结果；未完成项已单独记录';
         }
         Actions.update({ tone: 'success', message: `举报结束：本次成功${batch.summary.reported}条，检查${batch.summary.checked}条，跳过${batch.summary.skipped}条。${descriptions[batch.stopReason]}。`
-          + (batch.summary.pending ? `本次${batch.summary.pending}条结果待核验，未计成功且未重复发送。` : '')
+          + (earlyStars.length ? `${earlyStars.join('、')}连续3页均已处理，提前结束；后续页未检查。` : '')
+          + (batch.summary.pending ? `本次${batch.summary.pending}条结果待核验，未计成功，本批未重复发送。` : '')
           + (preparationFailed ? `其中${preparationFailed}条提交前准备失败，未发送，可再次运行处理。` : '')
           + (entryFailed ? `其中${entryFailed}条举报入口不可用，未发送，可再次运行处理。` : '')
           + (batch.summary.skippedPending ? `其中${batch.summary.skippedPending}条为历史待核验，已跳过且未重复举报。` : '')
           + (batch.unreadableRows ? `另有${batch.unreadableRows}条身份或正文不可核验，未操作。` : '') });
-        return { ok: true, ...batch.summary, stats: ReportLedger.stats(), batch };
+        return { ok: true, ...batch.summary, stats: unconditional ? { confirmed: batch.summary.reported, uncertain: batch.summary.pending } : ReportLedger.stats(), batch };
       } catch (error) {
         batch.phase = 'stopped';
         batch.interruptedStep = batch.progress;
@@ -3592,11 +3795,11 @@
         batch.error = { code: error.code || error.name, message: error.message };
         if (error.details) batch.error.details = error.details;
         if (error.cause?.name) batch.error.storageCause = error.cause.name;
-        ReportLedger.saveBatch(batch);
+        recorder.saveBatch(batch);
         throw error;
       } finally {
         limit.close();
-        ReportLedger.persistBatch(batch);
+        recorder.persistBatch(batch);
       }
     }
     return Object.freeze({ execute });
@@ -3618,20 +3821,19 @@
       return { n, goodsId };
     }
     function reportParams(value = {}) {
+      const strategy = value?.strategy;
+      if (strategy !== undefined && !['template', 'unconditional', 'one-star-all'].includes(strategy)) {
+        throw new HelperError('INVALID_REPORT_STRATEGY', '未知举报处理方式。');
+      }
+      const unconditional = ['unconditional', 'one-star-all'].includes(strategy);
       let p;
       try { p = params(value); } catch (error) {
-        if (error.code === 'INVALID_N') throw new HelperError('INVALID_REPORT_N',
-          '举报数量必须为正整数，留空处理全部符合条件的结果。');
+        if (error.code === 'INVALID_N') throw new HelperError('INVALID_REPORT_N', unconditional
+          ? '举报数量必须为正整数，无条件举报留空时目标为30条。'
+          : '举报数量必须为正整数，留空处理全部符合条件的结果。');
         throw error;
       }
-      if (value?.strategy !== undefined) {
-        if (!['template', 'unconditional', 'one-star-all'].includes(value.strategy)) {
-          throw new HelperError('INVALID_REPORT_STRATEGY', '未知举报处理方式。');
-        }
-        if (value.strategy !== 'template') {
-          p.strategy = value.strategy === 'one-star-all' ? 'unconditional' : value.strategy;
-        }
-      }
+      if (unconditional) p.strategy = 'unconditional';
       return p;
     }
     async function execute(p, job, templates) {
@@ -4059,11 +4261,10 @@
 
     function reportInspection() {
       try {
-        const stats = ReportLedger.stats();
-        const batch = ReportLedger.lastBatch();
+        const batch = lastReportBatch();
         let message = '';
         message += DOM.root() ? ['unconditional', 'one-star-all'].includes(batch?.strategy)
-          ? '\n无条件举报按1星→2星→3星处理，正文不限；成功一条计数加1。'
+          ? '\n无条件举报按1星→2星→3星处理，正文不限，留空目标30条。'
           : '\n一键运行按1星→2星→3星处理；仅匹配无文字评价。'
           : '\n当前页面可启动；一键运行自动进入评价页。';
         if (batch) {
@@ -4072,6 +4273,7 @@
           const reasons = { target_reached: '成功举报目标已达到',
             daily_report_limit: '平台明确提示今日举报次数已达上限',
             report_reason_repeatedly_disabled: '连续两条评价的举报原因持续不可用，批次已暂停',
+            historical_pages: '有星级连续3页均已处理，提前结束；后续页未检查',
             stars_exhausted: '当前状态全部完成：1至3星结果已全部处理，暂无需要处理的评价' };
           const counts = batch.summary;
           const entryFailed = BatchSnapshot.count(batch, 'skipped_report_entry_failure');
@@ -4083,7 +4285,13 @@
             ? '尚未核验选中星级' : `当前${batch.star}星`;
           message += `\n本次运行：${phases[batch.phase] || '未知阶段'}；${starState}。`
             + `\n本次成功举报${counts.reported}/${batch.target ?? '全部'}条；检查${counts.checked}条；跳过${counts.skipped}条。`
-            + `\n本次待核验${counts.pending ?? 0}条；跳过历史待核验${counts.skippedPending ?? 0}条。`;
+            + `\n本次待核验${counts.pending ?? 0}条。`;
+          if (counts.skippedPending) message += `\n跳过历史待核验${counts.skippedPending}条。`;
+          for (const result of batch.starResults || []) {
+            if (result.state === 'historical_pages') {
+              message += `\n${result.star}星在第${result.stoppedOnPage}页提前结束；后续页未检查。`;
+            } else if (result.state === 'exhausted') message += `\n${result.star}星已到末页。`;
+          }
           if (entryFailed) message += `\n举报入口不可用${entryFailed}条，未发送；可再次运行处理。`;
           if (batch.unreadableRows) message += `\n身份或正文不可核验${batch.unreadableRows}条，未操作。`;
           if (batch.stopReason) message += `\n结束原因：${reasons[batch.stopReason] || batch.stopReason}。`;
@@ -4094,8 +4302,11 @@
           if (batch.queryClickedAt) message += `\n最近查询点击：${new Date(batch.queryClickedAt).toLocaleTimeString('zh-CN', { hour12: false })}。`;
           message += recoveryLine(batch);
         } else message += '\n尚无举报批次记录。';
-        message += `\n历史台账：累计确认举报${stats.confirmed}条；待核验${stats.uncertain}条。`
-          + (stats.uncertain ? '\n历史待核验仅跳过对应评价，不阻止新批次处理其他记录。' : '');
+        try {
+          const stats = ReportLedger.stats();
+          message += `\n普通举报台账：累计确认${stats.confirmed}条；待核验${stats.uncertain}条。`
+            + (stats.uncertain ? '\n普通举报按历史台账跳过待核验评价。' : '');
+        } catch (error) { message += `\n普通举报台账：${error.message}`; }
         if (reportCheckedAt) message += `\n手动检查：${reportCheckedAt}；状态持续自动更新。`;
         return { message: message.trim(), tone: batch?.error ? 'error' : 'info' };
       } catch (error) {
@@ -4204,14 +4415,14 @@
           </div>
           <div id="report-body" hidden>
             <label for="report-n">举报数量（本次成功数量）</label>
-            <input id="report-n" type="text" inputmode="numeric" placeholder="例如 5；留空处理全部符合条件的结果">
+            <input id="report-n" type="text" inputmode="numeric" placeholder="例如 5；一键留空不限，无条件留空30">
             <label for="report-goods">商品 ID（可选）</label>
             <input id="report-goods" type="text" inputmode="numeric" placeholder="留空查询全部商品">
             <button id="report-run-once" type="button">一键运行</button>
             <button id="report-stop" type="button" aria-describedby="report-stop-help">急停</button>
             <p id="report-stop-help" class="hint">停止后续操作；已提交的举报无法撤销。</p>
             <button id="report-unconditional" type="button">无条件举报</button>
-            <p class="hint">此按钮使用上方举报数量和商品ID，按1星→2星→3星处理；正文不限。</p>
+            <p class="hint">按1星→2星→3星处理可读取的评价，留空目标为本批确认成功30条。平台限额会立即结束批次。某星级连续3个完整页均已处理时提前结束该星级，后续页可能还有待处理评价。</p>
             <p id="report-status" role="status" aria-live="polite"></p>
             <div class="tools">
               <button id="report-refresh" type="button">检查状态</button>
@@ -4224,7 +4435,7 @@
               <div class="tools"><button id="report-copy-save" type="button">保存文案</button>
                 <button id="report-copy-reset" type="button">恢复默认</button></div>
               <p id="report-copy-feedback" class="copy-feedback" role="status">保存后用于下次运行。</p></details>
-            <p class="hint">一键运行按1星→2星→3星处理，仅举报正文完全等于“该用户未填写文字评价”的记录。每次运行重新计数，历史待核验只跳过对应评价；达到数量或全部处理完后结束。提交成功表示平台已接收。</p>
+            <p class="hint">一键运行按1星→2星→3星处理正文完全等于“该用户未填写文字评价”的记录。留空遍历全部符合条件的结果，按普通台账跳过历史待核验评价。确认成功表示平台已接收。</p>
           </div>
         </section>`;
       shadow.querySelector('#run-once').addEventListener('click', () => {
@@ -4349,7 +4560,7 @@
       shadow.querySelector('#report-inspection').textContent = reportReading.message;
       shadow.querySelector('#report-inspection').dataset.tone = reportReading.tone;
       let batch;
-      try { batch = layout.taskMode === 'report' ? ReportLedger.lastBatch() : Ledger.lastBatch(); }
+      try { batch = layout.taskMode === 'report' ? lastReportBatch() : Ledger.lastBatch(); }
       catch { /* 检查状态已显示错误；坏旧快照不阻止新批次覆盖。 */ }
       const counts = batch?.summary;
       const compact = shadow.querySelector('#compact-count');
@@ -4428,6 +4639,7 @@
       refresh();
       void Ledger.refreshJournal().catch(() => { /* 运行时显示台账错误。 */ });
       void ReportLedger.refreshView().then(refresh).catch(() => { /* 检查状态与运行会显示具体错误。 */ });
+      void ReportDiagnostics.maintain().catch(() => { /* 无条件举报与导出会显示具体错误。 */ });
     }
 
     function stop() {
@@ -4469,7 +4681,8 @@
       startUnconditionalReportBatch: Workflow.startUnconditionalReport,
       startOneStarReportBatch: Workflow.startOneStarReport,
       oneClickReportRun: Workflow.startReport,
-      readReportBatch: () => structuredClone(ReportLedger.lastBatch()),
+      readReportBatch: () => structuredClone(lastReportBatch()),
+      readUnconditionalReportDiagnostics: ReportDiagnostics.read,
       refreshReportJournal: ReportLedger.refreshView,
       readReportJournal: ReportLedger.journal,
       readReportStats: ReportLedger.stats,
