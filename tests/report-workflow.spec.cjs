@@ -614,14 +614,46 @@ async function main() {
     assert.equal((await run(page)).code, 'INVALID_REPORT_JOURNAL');
     await page.evaluate(() => {
       localStorage.removeItem('pdd-evaluation-helper:reports:v1');
-      const original = Storage.prototype.setItem;
-      Storage.prototype.setItem = function(key, value) {
-        if (key === 'pdd-evaluation-helper:reports:v1') throw new Error('offline stats storage blocked');
-        return original.call(this, key, value);
+      const original = IDBObjectStore.prototype.add;
+      IDBObjectStore.prototype.add = function(row) {
+        const request = original.apply(this, arguments);
+        if (this.name === 'attempts' && row.entry?.status === 'submitting') {
+          request.addEventListener('success', () => request.transaction.abort(), { once: true });
+        }
+        return request;
       };
     });
     assert.equal((await run(page, { n: 1 })).code, 'STORAGE_UNAVAILABLE');
-    assert.equal((await state(page)).submissions.length, 0);
+    const result = await state(page);
+    assert.equal(result.submissions.length, 0);
+    assert.equal(result.journal.attempts.length, 0);
+  });
+  test('新建举报台账时旧 localStorage 标记被拒，仍通过 IndexedDB 登记并防重', 'normal', async (page, context) => {
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (this === localStorage && key === 'pdd-evaluation-helper:reports:v1') {
+          throw new Error('offline legacy migration marker blocked');
+        }
+        return original.call(this, key, value);
+      };
+    });
+    assert.equal((await run(page, { n: 1 })).reported, 1);
+    const before = await state(page);
+    assert.equal(before.submissions.length, 1);
+    assert.equal(before.journal.attempts[0].status, 'confirmed');
+    const priorOrder = before.submissions[0].order;
+    assert.equal(await page.evaluate(() => localStorage.getItem('pdd-evaluation-helper:reports:v1')), null);
+    const reopened = await context.newPage();
+    try {
+      await reopened.goto(evaluationUrl);
+      await reopened.addScriptTag({ content: source });
+      assert.equal((await run(reopened, { n: 1 })).reported, 1);
+      const after = await state(reopened);
+      assert.equal(after.submissions.length, 1);
+      assert.notEqual(after.submissions[0].order, priorOrder);
+      assert.deepEqual(after.journal.attempts.map(entry => entry.status), ['confirmed', 'confirmed']);
+    } finally { await reopened.close(); }
   });
   test('从举报回到回复自动清掉低星筛选，回复条件保持原功能', 'normal', async page => {
     await run(page, { n: 1 });
