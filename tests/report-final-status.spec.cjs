@@ -7,16 +7,17 @@ const path = require('node:path');
 const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const original = fs.readFileSync(path.join(__dirname, '..', 'pdd-evaluation-filter.user.js'), 'utf8');
 const source = process.env.PDD_PRODUCTION_TIMERS ? original : original
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const fixture = fs.readFileSync(path.join(__dirname, 'report-fixture.html'), 'utf8');
 const finalText = '举报成功，不计入店铺考核';
 const cases = [];
 const test = (name, fn) => cases.push({ name, fn });
 const run = (page, options = { n: 1 }, special = false) => page.evaluate(({ options, special }) =>
-  window.PDDEvaluationHelper[special ? 'startOneStarReportBatch' : 'startReportBatch'](options)
+  window.PDDEvaluationHelper[special ? 'startUnconditionalReportBatch' : 'startReportBatch'](options)
     .catch(error => ({ code: error.code, message: error.message })), { options, special });
 const state = page => page.evaluate(() => ({ ...window.sim,
   batch: window.PDDEvaluationHelper.readReportBatch(),
@@ -44,14 +45,14 @@ test('终态成功英文逗号兼容，仍完整识别', async page => {
   assert.equal((await run(page)).reported, 1);
   assert.equal((await state(page)).submissions.length, 1);
 });
-test('终态成功用于无条件一星有文字评价', async page => {
+test('终态成功用于无条件举报有文字评价', async page => {
   await page.evaluate(() => {
     window.sim.records[0].content = '普通手写评价，仅用于合成测试';
     window.renderFixture();
   });
   assert.equal((await run(page, { n: 1 }, true)).reported, 1);
   const s = await state(page);
-  assert.equal(s.journal.attempts[0].strategy, 'one-star-all');
+  assert.equal(s.journal.attempts[0].strategy, 'unconditional');
   assert.deepEqual(s.queries.map(q => q.star), [1]);
 });
 test('页面已有终态且无本机历史时跳过，继续下一条达到目标', async page => {

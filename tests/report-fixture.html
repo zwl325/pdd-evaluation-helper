@@ -47,7 +47,7 @@
     order: `880000-${String(i + 1).padStart(9, '0')}`, goodsId: i % 2 ? '8001' : '8002',
     time: `2026-10-14 10:00:${String(i).padStart(2, '0')}`, star, content, reported: false })),
     page: 1, pageSize: 2, filterStar: 1, filterGoods: '', queries: [], submissions: [], opens: [],
-    visits: [], goodsEvents: [], filterClicks: [], earlyActions: [],
+    visits: [], turns: [], goodsEvents: [], filterClicks: [], earlyActions: [],
     keepReported: mode === 'keep', delay: 25 };
   const s = window.sim;
   if (mode === 'large') s.records = Array.from({ length: 40 }, (_, i) => ({
@@ -172,6 +172,29 @@
     if (mode === 'modal-unstable') { setTimeout(markLoading, 120); setTimeout(finishLoading, 500); }
     const label = modal.querySelector('label');
     if (mode === 'duplicate-reason') label.after(label.cloneNode(true));
+    // 平台当日举报上限：选项仍渲染但 label 与 input 同时禁用。
+    if (['reason-daily-limit', 'reason-daily-limit-page', 'reason-limit-variant', 'reason-not-at-limit'].includes(mode)) {
+      const alert = document.createElement('p');
+      if (mode !== 'reason-limit-variant') alert.setAttribute('role', 'alert');
+      alert.textContent = mode === 'reason-limit-variant' ? '温馨提示：您今日的举报次数已用完，请明天再试。'
+        : mode === 'reason-not-at-limit' ? '您今日的举报次数尚未达到上限。' : '今日举报次数已达上限。';
+      if (mode === 'reason-daily-limit-page') document.body.append(alert);
+      else modal.append(alert);
+    }
+    if (['reason-daily-limit', 'reason-disabled-briefly'].includes(mode) ||
+        mode === 'reason-disabled' && rec === s.records[0] ||
+        mode === 'reason-disabled-after-success' && rec === s.records[1] ||
+        mode === 'reason-disabled-repeatedly' && s.records.slice(1, 3).includes(rec) ||
+        mode === 'reason-disabled-before-success' && s.records.slice(0, 2).includes(rec)) {
+      const setDisabled = value => {
+        label.querySelector('input').disabled = value;
+        if (value && mode !== 'reason-disabled-before-success') label.setAttribute('aria-disabled', 'true');
+        else label.removeAttribute('aria-disabled');
+      };
+      setDisabled(true);
+      // briefly：渲染/校验延迟，300ms 后恢复可点击，用于验证不会误判为当日上限。
+      if (mode === 'reason-disabled-briefly') setTimeout(() => setDisabled(false), 300);
+    }
     const input = modal.querySelector('textarea');
     if (mode === 'existing-text') input.value = '现有说明';
     const submit = modal.querySelector('[data-tracking-viewid="new_confirm_report_btn"]');
@@ -203,7 +226,32 @@
       if (!loaded) s.earlyActions.push('submit');
       s.submissions.push({ order, star: rec.star, value: input.value, receivedInput, receivedChange,
         reason: label.dataset.checked, reasonType: submit.getAttribute('data-tracking-click-params') });
+      if (mode === 'reason-limit-multiple-posts') {
+        void fetch('/offline-test/report-limit', { method: 'POST' });
+        void fetch('/offline-test/report-ack', { method: 'POST' });
+      }
+      if (mode === 'reason-limit-fetch') {
+        fetch('/offline-test/report-limit', { method: 'POST' }).then(response => response.json()).then(() => modal.remove());
+        return;
+      }
+      if (mode === 'reason-limit-xhr') {
+        const request = new XMLHttpRequest();
+        request.open('POST', '/offline-test/report-limit');
+        request.responseType = 'json';
+        request.addEventListener('loadend', () => modal.remove());
+        request.send();
+        return;
+      }
       setTimeout(() => {
+        if (['reason-daily-limit-after-submit', 'reason-daily-limit-flash'].includes(mode)) {
+          modal.remove();
+          const alert = document.createElement('p');
+          alert.setAttribute('role', 'alert');
+          alert.textContent = '今日举报次数已达上限。';
+          document.body.append(alert);
+          if (mode === 'reason-daily-limit-flash') setTimeout(() => alert.remove(), 25);
+          return;
+        }
         if (s.acceptanceScenario) {
           const scenario = s.acceptanceScenario;
           if (scenario !== 'keep-modal') modal.remove();
@@ -244,8 +292,14 @@
     const order = event.target.getAttribute('data-order');
     if (order) { event.preventDefault(); openReport(order); return; }
     const direction = event.target.getAttribute('data-testid');
-    if (direction === 'beast-core-pagination-next') load(() => { s.page++; });
-    if (direction === 'beast-core-pagination-prev') load(() => { s.page--; });
+    if (direction === 'beast-core-pagination-next') {
+      s.turns.push({ star: s.filterStar, from: s.page, direction: 'next' });
+      load(() => { s.page++; });
+    }
+    if (direction === 'beast-core-pagination-prev') {
+      s.turns.push({ star: s.filterStar, from: s.page, direction: 'prev' });
+      load(() => { s.page--; });
+    }
   });
 </script>
 </html>

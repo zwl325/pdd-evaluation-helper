@@ -19,21 +19,14 @@ jobs:
       - name: Check JavaScript syntax
         run: |
           node --check pdd-evaluation-filter.user.js
-          node --check scripts/sync-metadata.cjs
-          node --check tests/filter-helper.spec.cjs
-          node --check tests/batch-workflow.spec.cjs
-          node --check tests/report-workflow.spec.cjs
-          node --check tests/record-time.spec.cjs
-          node --check tests/report-counter-templates.spec.cjs
-          node --check tests/report-batch-reset.spec.cjs
-          node --check tests/audit-loading.spec.cjs
-          node --check tests/audit-storage.spec.cjs
-          node --check tests/audit-dom.spec.cjs
-          node --check tests/report-acceptance.spec.cjs
-          node --check tests/report-final-status.spec.cjs
-          node --check tests/pagination.spec.cjs
-          node --check tests/metadata.spec.cjs
+          for file in scripts/*.cjs tests/*.cjs; do
+            node --check "$file"
+          done
       - name: Check version and update metadata
         run: node scripts/sync-metadata.cjs --check
       - name: Verify release version tooling
         run: node tests/metadata.spec.cjs
+      - name: Verify local internal update service
+        run: node tests/local-update.spec.cjs
+      - name: Verify query observer forwarding and reinstallation
+        run: node tests/query-observer.spec.cjs

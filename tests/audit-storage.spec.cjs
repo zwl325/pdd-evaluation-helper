@@ -8,10 +8,11 @@ const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const original = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
 const source = process.env.PDD_PRODUCTION_TIMERS ? original : original
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const cases = [];
 const test = (name, mode, fn, before) => cases.push({ name, mode, fn, before });
 const reportText = '请平台审核组认真核实本次评价与实际订单信息是否一致，谢谢。';
@@ -80,54 +81,341 @@ for (const mode of ['reply', 'report']) {
 
   test(`${mode}真正业务台账写入失败仍零提交保护`, mode, async page => {
     await page.evaluate(mode => {
-      window.auditOriginalSet = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (key, value) {
-        if (this === localStorage && key === (mode === 'report'
-          ? 'pdd-evaluation-helper:reports:v1' : 'pdd-evaluation-helper:submissions:v1')) {
-          throw new DOMException('synthetic business quota', 'QuotaExceededError');
-        }
-        return window.auditOriginalSet.call(this, key, value);
+      window.auditOriginalAdd = IDBObjectStore.prototype[mode === 'report' ? 'add' : 'put'];
+      const method = mode === 'report' ? 'add' : 'put';
+      IDBObjectStore.prototype[method] = function (value, ...args) {
+        if (this.name === 'attempts' && value.entry?.status === 'submitting') this.transaction.abort();
+        return window.auditOriginalAdd.call(this, value, ...args);
       };
     }, mode);
     assert.equal((await invoke(page, mode)).code, 'STORAGE_UNAVAILABLE');
     assert.equal(await page.evaluate(() => window.sim.submissions.length), 0);
-    await page.evaluate(() => {
-      Storage.prototype.setItem = window.auditOriginalSet;
+    await page.evaluate(mode => {
+      IDBObjectStore.prototype[mode === 'report' ? 'add' : 'put'] = window.auditOriginalAdd;
       document.querySelectorAll('[data-testid="beast-core-modal-inner"]').forEach(node => node.remove());
-    });
-    assert.equal((await invoke(page, mode)).ok, true);
+    }, mode);
+    const retry = await invoke(page, mode);
+    assert.equal(retry.ok, true, retry.message);
   });
 
-  test(`${mode}提交前快照写失败不产生假的待核验历史`, mode, async page => {
+  test(`${mode}批次快照拒写仍正常处理且保留确认台账`, mode, async page => {
     await page.evaluate(key => {
       window.auditOriginalSet = Storage.prototype.setItem;
       Storage.prototype.setItem = function (name, value) {
-        if (this === sessionStorage && name === key &&
-            JSON.parse(value).records.some(record => record.status === 'submitting')) {
-          throw new DOMException('synthetic session quota before click', 'QuotaExceededError');
+        if (this === sessionStorage && name === key) {
+          throw new DOMException('synthetic session quota', 'QuotaExceededError');
         }
         return window.auditOriginalSet.call(this, name, value);
       };
     }, key);
-    const first = await invoke(page, mode);
-    assert.equal(first.code, 'STORAGE_UNAVAILABLE');
-    assert.equal(await page.evaluate(() => window.sim.submissions.length), 0);
-    await page.evaluate(() => {
-      Storage.prototype.setItem = window.auditOriginalSet;
-      document.querySelectorAll('[data-testid="beast-core-modal-inner"]').forEach(node => node.remove());
-    });
-    const unresolved = await page.evaluate(mode => {
+    const result = await invoke(page, mode, mode === 'report' ? 2 : 3);
+    assert.equal(result.ok, true, result.message);
+    assert.equal(await page.evaluate(() => window.sim.submissions.length), 2);
+    const entries = await page.evaluate(mode => {
       const h = window.PDDEvaluationHelper;
-      const entries = mode === 'report' ? h.readReportJournal().attempts
-        : Object.values(h.readSubmissionJournal().entries);
-      return entries.filter(entry => ['submitting', 'submitted_unverified'].includes(entry.status));
+      return mode === 'report' ? h.readReportJournal().attempts : Object.values(h.readSubmissionJournal().entries);
     }, mode);
-    assert.deepEqual(unresolved, [], '已知尚未点击提交不能留下永久待核验');
+    assert.equal(entries.length, 2);
+    assert.ok(entries.every(entry => entry.status === 'confirmed'));
+  });
+
+  test(`${mode}同源本地配额耗尽可首次建独立防重台账`, mode, async (page, context) => {
+    const seeded = await page.evaluate(() => {
+      const key = 'fixture-origin-quota-padding';
+      const occupied = Object.keys(localStorage).reduce((sum, name) => sum + name.length + localStorage.getItem(name).length, 0);
+      localStorage.setItem(key, 'x'.repeat(5 * 1024 * 1024 - occupied - key.length));
+      try { localStorage.setItem('quota-check', 'x'); } catch (error) { return error.name; }
+    });
+    assert.equal(seeded, 'QuotaExceededError');
     assert.equal((await invoke(page, mode)).ok, true);
-    const snapshot = await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key);
-    assert.equal(snapshot.records.some(record => record.status === 'skipped_pending_history'), false);
+    const second = await context.newPage();
+    await second.goto(page.url());
+    await second.addScriptTag({ content: source });
+    const next = await invoke(second, mode);
+    assert.equal(next.ok, true, next.message);
+    const orders = await second.evaluate(() => window.sim.submissions.map(row => row.order));
+    if (mode === 'reply') assert.deepEqual(orders, []);
+    else assert.notEqual(orders[0], await page.evaluate(() => window.sim.submissions[0].order));
+    await second.close();
+  });
+
+  test(`${mode}另一模式文案损坏仍按本模式文案提交`, mode, async page => {
+    await page.evaluate(mode => {
+      const h = window.PDDEvaluationHelper;
+      const value = { schema: 1, ...h.readTemplates(), [mode === 'reply' ? 'reportText' : 'replyText']: '' };
+      localStorage.setItem('pdd-evaluation-helper:templates:v1', JSON.stringify(value));
+    }, mode);
+    assert.equal((await invoke(page, mode)).ok, true);
+    assert.equal(await page.evaluate(() => window.sim.submissions.length), 1);
+  });
+
+  test(`${mode}同页一条时间无法识别仍提交另一条`, mode, async page => {
+    const expected = await page.evaluate(mode => {
+      const records = window.sim.records;
+      if (mode === 'reply') records[1].time = 'invalid time';
+      else records[0].time = 'invalid time';
+      return records[mode === 'report' ? 1 : 0].order;
+    }, mode);
+    const result = await invoke(page, mode);
+    assert.equal(result.ok, true, result.message);
+    const state = await page.evaluate(mode => {
+      const h = window.PDDEvaluationHelper;
+      return { batch: mode === 'report' ? h.readReportBatch() : h.readBatch(), orders: window.sim.submissions.map(row => row.order) };
+    }, mode);
+    assert.deepEqual(state.orders, [expected]);
+    assert.equal(state.batch.unreadableRows, 1);
+    assert.equal(state.batch.rowIssues[0].code, 'INCOMPLETE_RECORD');
   });
 }
+
+test('回复可定位的异常旧台账只隔离对应评价', 'reply', async page => {
+  const expected = await page.evaluate(() => {
+    const [record, , next] = window.sim.records;
+    const { order, goodsId, time } = record;
+    const key = JSON.stringify([order, goodsId, time]);
+    localStorage.setItem('pdd-evaluation-helper:submissions:v1', JSON.stringify({ schema: 1,
+      entries: { [key]: { key, order, goodsId, time, status: 'unknown_old_status', evidence: 'retain this' } } }));
+    return next.order;
+  });
+  const result = await invoke(page, 'reply', 3);
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.skippedPending, 1);
+  const state = await page.evaluate(() => ({ orders: window.sim.submissions.map(row => row.order),
+    entries: Object.values(window.PDDEvaluationHelper.readSubmissionJournal().entries) }));
+  assert.deepEqual(state.orders, [expected]);
+  assert.ok(state.entries.some(row => row.status === 'unknown_old_status' && row.evidence === 'retain this'));
+});
+
+test('回复防重登记期间弹框改变，撤回本次未发送登记', 'reply', async page => {
+  await page.evaluate(() => {
+    const original = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, ...args) {
+      const request = original.call(this, value, ...args);
+      if (this.name === 'attempts' && value.entry?.status === 'submitting') {
+        request.addEventListener('success', () => {
+          document.querySelector('[data-testid="beast-core-modal-inner"] textarea').value = 'externally changed';
+        }, { once: true });
+      }
+      return request;
+    };
+  });
+  assert.equal((await invoke(page, 'reply')).code, 'RECORD_CHANGED');
+  assert.equal(await page.evaluate(() => window.sim.submissions.length), 0);
+  assert.deepEqual(await page.evaluate(() => window.PDDEvaluationHelper.readSubmissionJournal().entries), {});
+});
+
+test('两个已打开的标签页共享最新回复防重版本，人工核验遵守运行锁', 'reply', async (page, context) => {
+  const second = await context.newPage();
+  try {
+    await second.goto(page.url());
+    await second.addScriptTag({ content: source });
+    await second.evaluate(() => window.PDDEvaluationHelper.refreshSubmissionJournal());
+    await page.evaluate(() => {
+      window.auditLock = navigator.locks.request('pdd-evaluation-helper:batch:v1', () =>
+        new Promise(resolve => { window.auditUnlock = resolve; }));
+    });
+    await page.waitForFunction(() => !!window.auditUnlock);
+    const verdict = await second.evaluate(() => window.PDDEvaluationHelper
+      .resolveSubmission('fixture', 'confirmed', 'synthetic review').catch(error => error.code));
+    assert.equal(verdict, 'OTHER_TAB_BUSY');
+    await page.evaluate(() => { window.auditUnlock(); return window.auditLock; });
+    assert.equal((await invoke(page, 'reply')).replied, 1);
+    const replay = await invoke(second, 'reply');
+    assert.equal(replay.ok, true, replay.message);
+    assert.equal(replay.replied, 0);
+    assert.equal(await second.evaluate(() => window.sim.submissions.length), 0);
+  } finally { await second.close(); }
+});
+
+test('举报 IndexedDB 第一版台账升级后保留原记录与防重', 'report', async page => {
+  const result = await invoke(page, 'report');
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.reported, 1);
+  const data = await page.evaluate(() => ({ first: window.PDDEvaluationHelper.readReportJournal().attempts[0],
+    orders: window.sim.submissions.map(row => row.order), expected: window.sim.records[1].order }));
+  assert.equal(data.first.id, 'old-indexeddb-record');
+  assert.deepEqual(data.orders, [data.expected]);
+}, async () => {
+  const { order, goodsId, time, content, star } = window.sim.records[0];
+  const attempt = { id: 'old-indexeddb-record', key: JSON.stringify([order, goodsId, time]), order,
+    goodsId, time, star, content, day: '2026-10-15', status: 'confirmed' };
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('pdd-evaluation-helper:reports', 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore('attempts', { keyPath: 'sequence', autoIncrement: true });
+      request.result.createObjectStore('metadata');
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(['attempts', 'metadata'], 'readwrite');
+    tx.objectStore('attempts').add({ entry: attempt });
+    tx.objectStore('metadata').put('active', 'legacyMigration');
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
+  db.close();
+  localStorage.setItem('pdd-evaluation-helper:reports:v1', JSON.stringify({ schema: 2, storage: 'indexedDB' }));
+});
+
+test('举报长期台账接近原生配额仍可迁移并逐条防重，刷新后继续生效', 'report', async (page, context) => {
+  const result = await page.evaluate(async () => {
+    const key = 'pdd-evaluation-helper:reports:v1';
+    const paddingKey = 'same-origin-fixture-padding';
+    const h = window.PDDEvaluationHelper;
+    const [confirmed, next] = window.sim.records;
+    const pending = { ...confirmed, time: '2026-10-13 10:00:00' };
+    const entries = [confirmed, pending].map(({ order, goodsId, time, star, content }, index) => ({
+      id: `legacy-${index}`, key: JSON.stringify([order, goodsId, time]), order, goodsId, time,
+      day: '2026-10-15', star, content, status: index ? 'submitted_unverified' : 'confirmed',
+      history: [{ status: 'submitting', at: '2026-10-15T00:00:00.000Z' }],
+      evidence: index ? 'TIMEOUT' : 'record_report_accepted',
+    }));
+    const old = JSON.stringify({ schema: 1, attempts: entries.map(entry => ({ ...entry,
+      entryDiagnostics: { last: { headers: [{ outerHTML: 'x'.repeat(2500000) }] } },
+    })) });
+    localStorage.setItem(key, old);
+    const occupied = Object.keys(localStorage).reduce((sum, name) => sum + name.length + localStorage.getItem(name).length, 0);
+    localStorage.setItem(paddingKey, 'x'.repeat(5 * 1024 * 1024 - occupied - paddingKey.length - 32));
+    let nativeError;
+    try { localStorage.setItem(key, old + ' '.repeat(64)); } catch (error) { nativeError = error.name; }
+    const run = await h.startUnconditionalReportBatch({ n: 1 });
+    const journal = h.readReportJournal();
+    return { nativeError, entries, legacy: journal.attempts.slice(0, 2),
+      lastStatus: journal.attempts.at(-1).status, marker: JSON.parse(localStorage.getItem(key)),
+      hasSnapshot: !!run.batch.records.at(-1).entryDiagnostics?.last, expectedOrder: next.order,
+      submissions: window.sim.submissions.map(row => row.order), stats: h.readReportStats() };
+  });
+  assert.equal(result.nativeError, 'QuotaExceededError');
+  assert.deepEqual(result.legacy, result.entries.map(entry => ({ ...entry, entryDiagnostics: {} })));
+  assert.equal(result.lastStatus, 'confirmed');
+  assert.deepEqual(result.marker, { schema: 2, storage: 'indexedDB' });
+  assert.equal(result.hasSnapshot, true);
+  assert.deepEqual(result.submissions, [result.expectedOrder]);
+  assert.deepEqual(result.stats, { confirmed: 2, uncertain: 1 });
+
+  const second = await context.newPage();
+  try {
+    await second.goto(page.url());
+    await second.addScriptTag({ content: source });
+    const resumed = await second.evaluate(async () => {
+      const key = 'pdd-evaluation-helper:reports:v1';
+      const h = window.PDDEvaluationHelper;
+      const loaded = await h.refreshReportJournal();
+      loaded.attempts[0].status = 'not_submitted_user_verified';
+      const viewIsolated = h.readReportJournal().attempts[0].status === 'confirmed';
+      const nativeGet = Storage.prototype.getItem;
+      const nativeSet = Storage.prototype.setItem;
+      Storage.prototype.getItem = function(name) {
+        if (this === localStorage && name === key) throw new Error('old report key unreadable');
+        return nativeGet.call(this, name);
+      };
+      Storage.prototype.setItem = function(name, value) {
+        if (this === localStorage && name === key) throw new Error('old report key unwritable');
+        return nativeSet.call(this, name, value);
+      };
+      try {
+        const run = await h.startUnconditionalReportBatch({ n: 1 });
+        return { viewIsolated, skipped: run.batch.records.slice(0, 2).map(row => row.status),
+          submissions: window.sim.submissions.map(row => row.order), expectedOrder: window.sim.records[2].order,
+          stats: h.readReportStats() };
+      } finally {
+        Storage.prototype.getItem = nativeGet;
+        Storage.prototype.setItem = nativeSet;
+      }
+    });
+    assert.equal(resumed.viewIsolated, true);
+    assert.deepEqual(resumed.skipped, ['skipped_previously_reported', 'skipped_previously_reported']);
+    assert.deepEqual(resumed.submissions, [resumed.expectedOrder]);
+    assert.deepEqual(resumed.stats, { confirmed: 3, uncertain: 1 });
+  } finally { await second.close(); }
+});
+
+test('举报迁移中途失败保留旧台账，重试后完整迁移且无重复记录', 'report', async page => {
+  const result = await page.evaluate(async () => {
+    const key = 'pdd-evaluation-helper:reports:v1';
+    const h = window.PDDEvaluationHelper;
+    const entries = window.sim.records.slice(0, 2).map((row, i) => ({ ...row, id: `legacy-${i}`,
+      key: JSON.stringify([row.order, row.goodsId, row.time]), day: '2026-10-15',
+      status: 'confirmed', history: [] }));
+    const legacy = JSON.stringify({ schema: 1, attempts: entries });
+    localStorage.setItem(key, legacy);
+    const nativeAdd = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function(row) {
+      if (this.name === 'attempts' && row.entry.id === 'legacy-1') throw new Error('simulated migration abort');
+      return nativeAdd.apply(this, arguments);
+    };
+    const failed = await h.startUnconditionalReportBatch({ n: 1 }).catch(error => error.code);
+    IDBObjectStore.prototype.add = nativeAdd;
+    const unchanged = localStorage.getItem(key) === legacy;
+    const before = window.sim.submissions.length;
+    const resumed = await h.startUnconditionalReportBatch({ n: 1 });
+    return { failed, unchanged, before, reported: resumed.reported, stats: h.readReportStats(),
+      sameLegacy: JSON.stringify(h.readReportJournal().attempts.slice(0, 2)) === JSON.stringify(entries) };
+  });
+  assert.deepEqual(result, { failed: 'STORAGE_UNAVAILABLE', unchanged: true, before: 0, reported: 1,
+    stats: { confirmed: 3, uncertain: 0 }, sameLegacy: true });
+});
+
+for (const cancel of [false, true]) {
+  test(cancel ? '举报预留提交期间急停，零点击并撤销已知未发送的预留' : '举报预留事务提交失败，零点击并可重新运行',
+    'report', async page => {
+      const result = await page.evaluate(async cancel => {
+        const h = window.PDDEvaluationHelper;
+        const nativeAdd = IDBObjectStore.prototype.add;
+        IDBObjectStore.prototype.add = function(row) {
+          const request = nativeAdd.apply(this, arguments);
+          if (this.name === 'attempts' && row.entry.status === 'submitting') {
+            request.addEventListener('success', () => {
+              if (cancel) h.cancel();
+              else request.transaction.abort();
+            }, { once: true });
+          }
+          return request;
+        };
+        const failed = await h.startUnconditionalReportBatch({ n: 1 }).catch(error => error.code);
+        IDBObjectStore.prototype.add = nativeAdd;
+        const attempts = (await h.refreshReportJournal()).attempts.length;
+        const before = window.sim.submissions.length;
+        document.querySelectorAll('[data-testid="beast-core-modal-inner"]').forEach(node => node.remove());
+        const resumed = await h.startUnconditionalReportBatch({ n: 1 });
+        return { failed, attempts, before, reported: resumed.reported, submissions: window.sim.submissions.length };
+      }, cancel);
+      assert.deepEqual(result, { failed: cancel ? 'CANCELLED' : 'STORAGE_UNAVAILABLE', attempts: 0, before: 0,
+        reported: 1, submissions: 1 });
+    });
+}
+
+test('举报点击后数据库结果拒写，重新打开仍保留待核验且跳过该条', 'report', async (page, context) => {
+  const first = await page.evaluate(async () => {
+    const h = window.PDDEvaluationHelper;
+    const nativePut = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(row) {
+      const request = nativePut.apply(this, arguments);
+      if (this.name === 'attempts') request.addEventListener('success', () => request.transaction.abort(), { once: true });
+      return request;
+    };
+    try {
+      const error = await h.startUnconditionalReportBatch({ n: 1 }).catch(error => error.code);
+      return { error, submissions: window.sim.submissions.length, stats: h.readReportStats() };
+    } finally { IDBObjectStore.prototype.put = nativePut; }
+  });
+  assert.deepEqual(first, { error: 'STORAGE_UNAVAILABLE', submissions: 1, stats: { confirmed: 0, uncertain: 1 } });
+  const reopened = await context.newPage();
+  try {
+    await reopened.goto(page.url());
+    await reopened.addScriptTag({ content: source });
+    const next = await reopened.evaluate(async () => {
+      const h = window.PDDEvaluationHelper;
+      const run = await h.startUnconditionalReportBatch({ n: 1 });
+      return { skipped: run.batch.records[0].status, reported: run.reported,
+        stats: h.readReportStats(), orders: window.sim.submissions.map(row => row.order), nextOrder: window.sim.records[1].order };
+    });
+    assert.deepEqual(next, { skipped: 'skipped_pending_history', reported: 1,
+      stats: { confirmed: 1, uncertain: 1 }, orders: [next.nextOrder], nextOrder: next.nextOrder });
+  } finally { await reopened.close(); }
+});
 
 test('坏JSON文案可显式保存修复且不修改业务历史', 'report', async page => {
   const result = await page.evaluate(text => {

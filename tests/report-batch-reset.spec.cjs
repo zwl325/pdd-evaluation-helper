@@ -6,17 +6,22 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const original = fs.readFileSync(path.join(__dirname, '..', 'pdd-evaluation-filter.user.js'), 'utf8');
+// 导航使用独立8秒测试余量；查询和提交的加速预算不变。
 const source = process.env.PDD_PRODUCTION_TIMERS ? original : original
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,')
+  .replace('}, Config.resultTimeoutMs);\n      try {\n        location.assign',
+    '}, 8000);\n      try {\n        location.assign');
+if (!process.env.PDD_PRODUCTION_TIMERS) assert.ok(source.includes('}, 8000);\n      try {\n        location.assign'));
 const fixture = fs.readFileSync(path.join(__dirname, 'report-fixture.html'), 'utf8');
 const cases = [];
 const test = (name, fn) => cases.push({ name, fn });
 const panel = page => page.locator('#pdd-evaluation-helper-panel');
 const run = (page, options = { n: 1 }, special = false) => page.evaluate(({ options, special }) =>
-  window.PDDEvaluationHelper[special ? 'startOneStarReportBatch' : 'startReportBatch'](options)
+  window.PDDEvaluationHelper[special ? 'startUnconditionalReportBatch' : 'startReportBatch'](options)
     .catch(error => ({ code: error.code, message: error.message })), { options, special });
 const state = page => page.evaluate(() => ({ ...window.sim,
   batch: window.PDDEvaluationHelper.readReportBatch(), stats: window.PDDEvaluationHelper.readReportStats(),
@@ -65,9 +70,11 @@ test('同一旧未知只跳过该条，继续跨星级直到本次成功目标',
 test('首条结果未知继续下一条成功达到数量，未知单独计数且两次运行身份不重发', async page => {
   await page.evaluate(() => {
     const first = window.sim.records[1];
+    // 现场列表按未举报在前排序；三条同处第一页，避免“第一页已出现处理状态即停止翻页”规则改变本用例意图。
     window.sim.records = [first,
       { ...first, order: '880000-000000098', time: '2026-10-14 12:00:01' },
       { ...first, order: '880000-000000099', time: '2026-10-14 12:00:02' }];
+    window.sim.pageSize = 3;
     document.addEventListener('click', event => {
       if (event.target.matches('button[data-tracking-viewid="new_confirm_report_btn"]')) {
         window.sim.acceptanceScenario = window.sim.submissions.length === 0 ? 'body' : 'header';
@@ -159,7 +166,10 @@ test('本次未知后继续完成，再次运行重置批次并处理新评价�
   assert.equal(s.submissions.length, 2);
   assert.equal(new Set(s.submissions.map(r => r.order)).size, 2);
   assert.deepEqual(s.journal.attempts[0].submissionDiagnostics, old.journal.attempts[0].submissionDiagnostics);
-  assert.equal(s.journal.attempts[0].reconciliationDiagnostics.stage, 'reconcile');
+  assert.equal(s.journal.attempts[0].reconciliationDiagnostics, undefined);
+  const [observation] = s.batch.reconciliationObservations;
+  assert.equal(observation.attemptId, s.journal.attempts[0].id);
+  assert.equal(observation.stage, 'reconcile');
   const text = await panel(page).locator('#report-inspection').innerText();
   assert.match(text, /本次待核验0条；跳过历史待核验1条/);
   assert.doesNotMatch(text, /停止原因/);
@@ -210,7 +220,10 @@ test('遍历全为待核验历史时正常完成，零成功零新提交且明�
   assert.equal(s.submissions.length, 0);
   assert.deepEqual([s.batch.summary.reported, s.batch.summary.skippedPending, s.stats.uncertain], [0, 8, 8]);
   assert.equal(s.batch.stopReason, 'stars_exhausted');
-  assert.match(await panel(page).locator('#report-status').innerText(), /已全部处理.*8条为历史待核验/);
+  const message = await panel(page).locator('#report-status').innerText();
+  assert.match(message, /未完成项已单独记录.*8条为历史待核验/);
+  assert.doesNotMatch(message, /已全部处理|暂无需要处理/);
+  assert.match(await panel(page).locator('#report-inspection').innerText(), /未完成项已单独记录/);
 });
 test('旧受理历史仅修正累计数，不抵扣本次2条目标', async page => {
   await seed(page, [1], true);
@@ -222,14 +235,14 @@ test('旧受理历史仅修正累计数，不抵扣本次2条目标', async page
   assert.equal(s.batch.records.filter(r => r.status === 'confirmed').length, 2);
   assert.deepEqual(s.journal.attempts[0].submissionDiagnostics, { stage: 'after_submit', marker: 'original-preserved' });
 });
-test('其他星级旧未知不影响无条件一星入口且不越界查询', async page => {
+test('其他星级旧未知不影响无条件举报当前目标', async page => {
   await seed(page, [3, 6]);
   assert.equal((await run(page, { n: 1 }, true)).reported, 1);
   const s = await state(page);
   assert.deepEqual(s.queries.map(q => q.star), [1]);
   assert.equal(s.submissions.length, 1);
   assert.equal(s.stats.uncertain, 2);
-  assert.equal(s.batch.strategy, 'one-star-all');
+  assert.equal(s.batch.strategy, 'unconditional');
 });
 test('旧未知不存在于当前日期结果时不追查、不改写原诊断', async page => {
   await seed(page);
@@ -253,7 +266,8 @@ test('无成功证据的新提交仍不计成功，导出有限DOM诊断且保�
   assert.equal(s.batch.phase, 'completed');
   assert.equal(s.batch.error, undefined);
   assert.equal(s.batch.summary.pending, 1);
-  const d = s.journal.attempts[0].submissionDiagnostics;
+  const d = s.batch.records[0].submissionDiagnostics;
+  const { rowDOM, ...longTermDiagnostics } = d;
   assert.equal(d.status.accepted, false);
   assert.equal(d.status.linkCount, 0);
   assert.equal(d.waitError.code, 'TIMEOUT');
@@ -265,9 +279,10 @@ test('无成功证据的新提交仍不计成功，导出有限DOM诊断且保�
   const [download] = await Promise.all([page.waitForEvent('download'),
     page.evaluate(() => window.PDDEvaluationHelper.exportReportLedger())]);
   const exported = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
-  assert.deepEqual(exported.journal.attempts[0].submissionDiagnostics, d);
+  assert.deepEqual(exported.journal.attempts[0].submissionDiagnostics, longTermDiagnostics);
+  assert.deepEqual(exported.batch.records[0].submissionDiagnostics, d);
 });
-test('无条件一星遇到同一旧未知也只跳过该条，完成其他一星', async page => {
+test('无条件举报遇到同一旧未知也只跳过该条，完成当前目标', async page => {
   await seed(page, [0]);
   assert.equal((await run(page, { n: 2 }, true)).reported, 2);
   const s = await state(page);
@@ -278,6 +293,19 @@ test('无条件一星遇到同一旧未知也只跳过该条，完成其他一�
 test('从其他后台页跳转后也按本次商品运行，不继承旧停止状态', async page => {
   await seed(page);
   await page.goto('https://mms.pinduoduo.com/home/');
+  const trace = `(() => {
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function(key) {
+      if (key === 'pdd-evaluation-helper:pending:v1') {
+        const log = JSON.parse(sessionStorage.getItem('synthetic-nav-trace') || '[]');
+        log.push({ at: Date.now(), url: location.href, stack: new Error().stack });
+        sessionStorage.setItem('synthetic-nav-trace', JSON.stringify(log.slice(-8)));
+      }
+      return Reflect.apply(remove, this, [key]);
+    };
+  })();`;
+  await page.evaluate(trace);
+  await page.addInitScript({ content: trace });
   await page.addInitScript({ content: `document.addEventListener('DOMContentLoaded', () => {\n${source}\n}, {once:true});` });
   await page.addScriptTag({ content: source });
   await panel(page).locator('#mode-report').click();
@@ -320,7 +348,18 @@ async function main() {
         await item.fn(page);
         assert.deepEqual(errors, []);
         console.log(`PASS ${item.name}`);
-      } catch (error) { failures++; console.error(`FAIL ${item.name}\n${error.stack}`); }
+      } catch (error) {
+        failures++;
+        const diagnostics = await page.evaluate(() => ({
+          url: location.href, batch: window.PDDEvaluationHelper?.readReportBatch(),
+          pending: sessionStorage.getItem('pdd-evaluation-helper:pending:v1'),
+          panel: document.querySelector('#pdd-evaluation-helper-panel')?.shadowRoot
+            ?.querySelector('#report-status')?.innerText,
+          trace: sessionStorage.getItem('synthetic-nav-trace'),
+          queries: window.sim?.queries, submissions: window.sim?.submissions,
+        })).catch(() => null);
+        console.error(`FAIL ${item.name}\n${error.stack}\n${JSON.stringify(diagnostics)}`);
+      }
       finally { await context.close(); }
     }
   } finally { await browser.close(); }

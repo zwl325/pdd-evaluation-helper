@@ -8,10 +8,11 @@ const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const original = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
 const source = process.env.PDD_PRODUCTION_TIMERS ? original : original
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const cases = [];
 const test = (name, mode, fn, url) => cases.push({ name, mode, fn, url });
 const deferredDataMs = process.env.PDD_PRODUCTION_TIMERS ? 3500 : 900;
@@ -37,12 +38,12 @@ test('普通举报跳过正文含“加载中”的非模板评价后继续处�
   assert.equal((await reportState(page)).submissions, 1);
 });
 
-test('无条件举报1星允许评价正文包含“正在加载”', 'report', async page => {
+test('无条件举报允许评价正文包含“正在加载”', 'report', async page => {
   await page.evaluate(() => {
     window.sim.records[0].content = '商品一直显示正在加载，体验很差';
     window.renderFixture();
   });
-  const result = await run(page, 'startOneStarReportBatch', { n: 1 });
+  const result = await run(page, 'startUnconditionalReportBatch', { n: 1 });
   assert.equal(result.ok, true, result.message);
   assert.deepEqual([result.checked, result.reported, result.skipped], [1, 1, 0]);
   assert.equal((await reportState(page)).submissions, 1);
@@ -69,7 +70,7 @@ test('真实aria-busy持续存在时保持等待且不提交', 'report', async p
     };
     window.renderFixture();
   });
-  const result = await run(page, 'startOneStarReportBatch', { n: 1 });
+  const result = await run(page, 'startUnconditionalReportBatch', { n: 1 });
   assert.equal(result.code, 'TIMEOUT', result.message);
   const state = await reportState(page);
   assert.deepEqual([state.batch.summary.checked, state.submissions], [0, 0]);
@@ -85,7 +86,7 @@ test('无记录且仅有真实“正在加载”占位时不误报处理完成',
     };
     window.renderFixture();
   });
-  const result = await run(page, 'startOneStarReportBatch', { n: 1 });
+  const result = await run(page, 'startUnconditionalReportBatch', { n: 1 });
   assert.equal(result.code, 'TIMEOUT', result.message);
   const state = await reportState(page);
   assert.deepEqual([state.batch.summary.checked, state.submissions], [0, 0]);
@@ -218,7 +219,7 @@ test('分页先更新页码后返回数据时等待第二页并处理第三条',
       return originalPush(...items);
     };
   }, deferredDataMs);
-  const result = await run(page, 'startOneStarReportBatch', { n: 3 });
+  const result = await run(page, 'startUnconditionalReportBatch', { n: 3 });
   assert.equal(result.ok, true, result.message);
   assert.deepEqual([result.checked, result.reported], [3, 3]);
   assert.equal(result.batch.stopReason, 'target_reached');
@@ -245,7 +246,7 @@ test('取消浏览器离页确认后导航有界回收且可重新启动', 'repo
     window.addEventListener('beforeunload', window.auditBeforeUnload);
   });
   const dialogPromise = page.waitForEvent('dialog');
-  const starting = run(page, 'startOneStarReportBatch', { n: 1 });
+  const starting = run(page, 'startUnconditionalReportBatch', { n: 1 });
   const dialog = await dialogPromise;
   assert.equal(dialog.type(), 'beforeunload');
   await dialog.dismiss();
@@ -256,13 +257,13 @@ test('取消浏览器离页确认后导航有界回收且可重新启动', 'repo
     sessionStorage.getItem('pdd-evaluation-helper:pending:v1')), null);
   await page.waitForFunction(() =>
     !document.querySelector('#pdd-evaluation-helper-panel').shadowRoot
-      .querySelector('#report-one-star').disabled, null, { timeout: resultTimeoutMs + 4000 });
+      .querySelector('#report-unconditional').disabled, null, { timeout: resultTimeoutMs + 4000 });
   assert.equal(await page.evaluate(() =>
     sessionStorage.getItem('pdd-evaluation-helper:pending:v1')), null);
   await page.evaluate(() =>
     window.removeEventListener('beforeunload', window.auditBeforeUnload));
   const navigation = page.waitForURL(url => url.pathname === '/goods/evaluation/index');
-  const restarted = await run(page, 'startOneStarReportBatch', { n: 1 });
+  const restarted = await run(page, 'startUnconditionalReportBatch', { n: 1 });
   assert.equal(restarted.navigating, true, restarted.message);
   await navigation;
 }, 'https://mms.pinduoduo.com/home/');

@@ -9,11 +9,13 @@ const root = path.resolve(__dirname, '..');
 const replyFixture = fs.readFileSync(path.join(__dirname, 'batch-fixture.html'), 'utf8');
 const reportFixture = fs.readFileSync(path.join(__dirname, 'report-fixture.html'), 'utf8');
 const originalSource = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
+// 550ms分阶段加载后仍需核验300ms稳定，节流探测也需要余量。
 const source = process.env.PDD_PRODUCTION_TIMERS ? originalSource : originalSource
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 2000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const url = 'https://mms.pinduoduo.com/goods/evaluation/index';
 const run = (page, mode = 'report', params = { n: 1 }) => page.evaluate(async ({ mode, params }) => {
   try {

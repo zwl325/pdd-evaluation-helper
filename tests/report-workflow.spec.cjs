@@ -8,11 +8,13 @@ const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const fixture = fs.readFileSync(path.join(__dirname, 'report-fixture.html'), 'utf8');
 const originalSource = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
+// 弹框夹具包含500ms分阶段加载；保留300ms业务稳定窗口与节流探测的余量。
 const source = process.env.PDD_PRODUCTION_TIMERS ? originalSource : originalSource
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 2000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const expectedText = '平台审核组：\n近期店铺出现多个异常评价，经数据核查，存在以下可疑特征：\n\n1. 账号共性：头像简单或使用随机数字 ID。\n2. 行为异常：均直接购买，平均停留不足5分钟。\n3. 评价异常：差评均反映商品质量差。\n4. 物流正常：每24小时有物流更新，仍投诉物流慢。\n5. 关联特征：每逢大促集中出现中差评，请明察，还店铺清白。\n6. 我愿意退换货，但该同行拒绝，并以差评要挟，谋取不正当利益，影响公平竞争，请严查！';
 const template = '该用户未填写文字评价';
 const evaluationUrl = 'https://mms.pinduoduo.com/goods/evaluation/index?msfrom=mms_sidenav';
@@ -223,7 +225,7 @@ async function main() {
     assert.equal(result.ok, true, result.message);
     assert.deepEqual([result.checked, result.reported], [8, 5]);
   });
-  test('跨页后成功删除记录，返回前页防止漏查', 'normal', async page => {
+  test('跨页后成功删除记录，不回退首页也不漏查', 'normal', async page => {
     await page.evaluate(template => {
       window.sim.records.slice(0, 3).forEach((rec, i) => { rec.content = i === 2 ? template : '不符合'; });
       window.sim.records.push({ ...window.sim.records[2], order: '880000-000000009', content: template });
@@ -231,18 +233,19 @@ async function main() {
     }, template);
     const result = await run(page, { n: 2 });
     assert.equal(result.reported, 2);
-    assert.ok((await state(page)).visits.some(visit => visit.star === 1 && visit.page === 1 && visit.submitted === 1));
-    assert.deepEqual((await state(page)).submissions.map(rec => rec.order), ['880000-000000003', '880000-000000009']);
+    const s = await state(page);
+    // 列表收缩由当前页重绘承接：脚本不再主动点击“上一页”回退，也不因补位漏掉后移记录。
+    assert.equal(s.turns.filter(turn => turn.star === 1 && turn.direction === 'prev').length, 0);
+    assert.deepEqual(s.submissions.map(rec => rec.order), ['880000-000000003', '880000-000000009']);
   });
 
   for (const [mode, code] of [
     ['wrong-star', 'REPORT_STAR_MISMATCH'], ['wrong-modal', 'UNEXPECTED_REPORT_MODAL'],
     ['modal-star', 'REPORT_MODAL_STAR_MISMATCH'], ['modal-content', 'REPORT_MODAL_CONTENT_MISMATCH'],
     ['content-change', 'REPORT_MODAL_CONTENT_MISMATCH'], ['identity-change', 'REPORT_RECORD_CHANGED'],
-    ['filter-change', 'FILTER_CHANGED'], ['missing-reason', 'REPORT_REASON_UNAVAILABLE'],
+    ['filter-change', 'FILTER_CHANGED'],
     ['duplicate-reason', 'REPORT_REASON_UNAVAILABLE'], ['existing-text', 'EXISTING_REPORT_TEXT'],
-    ['short-max', 'REPORT_TOO_LONG'], ['wrong-reason-id', 'TIMEOUT'], ['text-rejected', 'TIMEOUT'],
-    ['disabled-submit', 'TIMEOUT'], ['residual', 'RESIDUAL_FILTER'],
+    ['short-max', 'REPORT_TOO_LONG'], ['residual', 'RESIDUAL_FILTER'],
     ['goods-rejected', 'TIMEOUT'], ['query-noop', 'TIMEOUT'],
   ]) test(`${mode}停止且零提交`, mode, async page => {
     const result = await run(page, { n: 1 });
@@ -250,6 +253,18 @@ async function main() {
     assert.equal((await state(page)).submissions.length, 0);
     assert.equal((await state(page)).stats.uncertain, 0);
   });
+  for (const [mode, code] of [['missing-reason', 'REPORT_REASON_UNAVAILABLE'],
+    ['wrong-reason-id', 'TIMEOUT'], ['text-rejected', 'TIMEOUT'], ['disabled-submit', 'TIMEOUT']]) {
+    test(`${mode}提交前有限恢复后跳过，零提交且不计成功`, mode, async page => {
+      const result = await run(page, { n: 1 });
+      assert.equal(result.ok, true, result.message);
+      assert.equal(result.reported, 0);
+      assert.ok(result.batch.records.some(rec =>
+        rec.status === 'skipped_pre_submit_failure' && rec.error.code === code));
+      assert.equal((await state(page)).submissions.length, 0);
+      assert.equal((await state(page)).stats.uncertain, 0);
+    });
+  }
   test('固定5个SVG仅部分高亮，正确处理1至3星且不把灰星计入评分', 'normal', async page => {
     const result = await run(page, { n: 4 });
     assert.equal(result.ok, true, result.message);

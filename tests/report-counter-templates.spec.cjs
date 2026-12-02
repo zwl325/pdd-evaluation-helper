@@ -7,11 +7,16 @@ const path = require('node:path');
 const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const original = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
+// 查询可加速；跨文档导航另留8秒，避免1.6秒测试预算提前清除交接任务。
 const source = process.env.PDD_PRODUCTION_TIMERS ? original : original
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 2000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,')
+  .replace('}, Config.resultTimeoutMs);\n      try {\n        location.assign',
+    '}, 8000);\n      try {\n        location.assign');
+if (!process.env.PDD_PRODUCTION_TIMERS) assert.ok(source.includes('}, 8000);\n      try {\n        location.assign'));
 const cases = [];
 const test = (name, mode, fn) => cases.push({ name, mode, fn });
 const panel = page => page.locator('#pdd-evaluation-helper-panel');
@@ -21,7 +26,7 @@ const state = page => page.evaluate(() => ({
   journal: window.PDDEvaluationHelper.readReportJournal(),
 }));
 const run = (page, options = { n: 2 }, special = false) => page.evaluate(({ options, special }) =>
-  window.PDDEvaluationHelper[special ? 'startOneStarReportBatch' : 'startReportBatch'](options)
+  window.PDDEvaluationHelper[special ? 'startUnconditionalReportBatch' : 'startReportBatch'](options)
     .catch(error => ({ code: error.code, message: error.message })), { options, special });
 const reportCopy = '平台审核组：\n请核实本次评价与实际订单情况，相关事实和凭证以订单记录为准，谢谢。';
 const replyCopy = '感谢您的支持！\n我们会继续认真做好服务，欢迎再次光临。';
@@ -57,41 +62,41 @@ test('数量留空遍历三个星级而无每日额度字段', 'report', async p
   assert.equal((await state(page)).batch.target, null);
   assert.doesNotMatch(await panel(page).locator('#report-inspection').innerText(), /今日|剩余额度|30条/);
 });
-test('特殊按钮正文不限目标2且不进入2星', 'report', async page => {
+test('无条件举报正文不限，目标2在1星完成即停止', 'report', async page => {
   assert.equal((await run(page, { n: 2 }, true)).reported, 2);
   const s = await state(page);
   assert.deepEqual(s.queries.map(q => q.star), [1]);
   assert.equal(s.submissions[0].order, s.records[0].order);
   assert.ok(s.batch.records.every(rec => rec.star === 1));
   assert.equal(s.journal.attempts[0].content, '商品质量有问题');
-  assert.equal(s.journal.attempts[0].strategy, 'one-star-all');
+  assert.equal(s.journal.attempts[0].strategy, 'unconditional');
 });
-test('特殊按钮留空只处理全部1星，包含普通正文及尾部空白', 'report', async page => {
-  assert.equal((await run(page, {}, true)).reported, 3);
+test('无条件举报留空按1星到3星处理全部正文', 'report', async page => {
+  assert.equal((await run(page, {}, true)).reported, 8);
   const s = await state(page);
-  assert.deepEqual(s.queries.map(q => q.star), [1]);
+  assert.deepEqual(s.queries.map(q => q.star), [1, 2, 3]);
   assert.equal(s.batch.stopReason, 'stars_exhausted');
-  assert.ok(s.submissions.every(rec => rec.star === 1));
+  assert.deepEqual([...new Set(s.submissions.map(rec => rec.star))], [1, 2, 3]);
 });
-test('特殊按钮数量超过1星总数时结束而不补2星', 'report', async page => {
-  assert.equal((await run(page, { n: 20 }, true)).reported, 3);
-  assert.deepEqual((await state(page)).queries.map(q => q.star), [1]);
-  assert.match(await panel(page).locator('#report-status').innerText(), /1星结果已全部处理/);
+test('无条件举报数量超过全部低星总数时正常完成1至3星', 'report', async page => {
+  assert.equal((await run(page, { n: 20 }, true)).reported, 8);
+  assert.deepEqual((await state(page)).queries.map(q => q.star), [1, 2, 3]);
+  assert.match(await panel(page).locator('#report-status').innerText(), /1星、2星、3星结果已全部处理/);
 });
-test('特殊按钮沿用指定商品并跨页遍历1星', 'report', async page => {
+test('无条件举报沿用指定商品并跨星级处理', 'report', async page => {
   await page.evaluate(() => { window.sim.pageSize = 1; window.sim.keepReported = true; });
-  const result = await run(page, { n: 2, goodsId: '8002' }, true);
-  assert.equal(result.reported, 2);
+  const result = await run(page, { n: 3, goodsId: '8002' }, true);
+  assert.equal(result.reported, 3);
   const s = await state(page);
   assert.ok(s.batch.records.every(rec => rec.goodsId === '8002'));
   assert.ok(s.visits.some(visit => visit.page === 2));
-  assert.deepEqual(s.queries.map(q => q.star), [1]);
+  assert.deepEqual(s.queries.map(q => q.star), [1, 2]);
 });
 test('普通已举报历史在特殊模式中仍跳过，不重复提交', 'report', async page => {
   await run(page, { n: 1 });
   const result = await run(page, {}, true);
-  assert.equal(result.reported, 2);
-  assert.equal((await state(page)).submissions.length, 3);
+  assert.equal(result.reported, 7);
+  assert.equal((await state(page)).submissions.length, 8);
 });
 test('特殊模式有文字评价取得记录级受理证据', 'report', async page => {
   await page.evaluate(() => { window.sim.acceptanceScenario = 'header'; });
@@ -107,12 +112,17 @@ test('特殊模式仍核验弹框全文不符时零提交', 'report', async page
   assert.equal((await state(page)).submissions.length, 0);
 });
 test('特殊模式待核验有文字评价恢复时保留原文且不重发', 'report', async page => {
-  await page.evaluate(() => { window.sim.acceptanceScenario = 'header'; });
-  await run(page, { n: 1 }, true);
   await page.evaluate(() => {
-    const data = window.PDDEvaluationHelper.readReportJournal();
-    data.attempts[0].status = 'submitted_unverified';
-    localStorage.setItem('pdd-evaluation-helper:reports:v1', JSON.stringify(data));
+    window.sim.acceptanceScenario = 'body';
+    window.sim.records.slice(1).forEach(record => { record.reported = true; });
+    window.renderFixture();
+  });
+  const first = await run(page, { n: 1 }, true);
+  assert.equal(first.pending, 1);
+  await page.evaluate(() => {
+    window.sim.records[0].statusPlacement = 'header';
+    window.sim.records.slice(1).forEach(record => { record.reported = false; });
+    window.sim.acceptanceScenario = 'header';
     window.sim.filterStar = 4;
     window.renderFixture();
   });
@@ -124,7 +134,7 @@ test('特殊模式待核验有文字评价恢复时保留原文且不重发', 'r
   assert.equal(s.stats.uncertain, 0);
   assert.notEqual(s.journal.attempts[0].reportText, reportCopy, '旧尝试保留实际旧文案，编辑文案不阻止核验');
 });
-test('特殊模式遇到其他星级未知历史时不越界查询且可新增1星', 'report', async page => {
+test('无条件举报遇到其他星级未知历史时按顺序新增1星', 'report', async page => {
   await page.evaluate(() => {
     const h = window.PDDEvaluationHelper;
     const rec = window.sim.records.find(rec => rec.star === 2);
@@ -218,6 +228,19 @@ test('特殊按钮从其他后台页导航时保留数量策略与文案快照',
   await page.goto('https://mms.pinduoduo.com/home/');
   await page.addScriptTag({ content: source });
   await page.evaluate(text => window.PDDEvaluationHelper.saveTemplate('report', text), reportCopy);
+  const trace = `(() => {
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function(key) {
+      if (key === 'pdd-evaluation-helper:pending:v1') {
+        const log = JSON.parse(sessionStorage.getItem('synthetic-nav-trace') || '[]');
+        log.push({ at: Date.now(), url: location.href, stack: new Error().stack });
+        sessionStorage.setItem('synthetic-nav-trace', JSON.stringify(log.slice(-8)));
+      }
+      return Reflect.apply(remove, this, [key]);
+    };
+  })();`;
+  await page.evaluate(trace);
+  await page.addInitScript({ content: trace });
   await page.addInitScript({ content: `document.addEventListener('DOMContentLoaded', () => {
     const changed = { schema: 1, replyText: ${JSON.stringify(replyCopy)}, reportText: '跳转后另存文案'.repeat(8) };
     localStorage.setItem('pdd-evaluation-helper:templates:v1', JSON.stringify(changed));
@@ -225,11 +248,13 @@ test('特殊按钮从其他后台页导航时保留数量策略与文案快照',
   }, { once: true });` });
   await panel(page).locator('#mode-report').click();
   await panel(page).locator('#report-n').fill('2');
-  await panel(page).locator('#report-one-star').click();
-  await page.waitForFunction(() => window.PDDEvaluationHelper?.readReportBatch()?.phase === 'completed');
+  await panel(page).locator('#report-unconditional').click();
+  await page.waitForFunction(() => ['completed', 'stopped']
+    .includes(window.PDDEvaluationHelper?.readReportBatch()?.phase));
   const s = await state(page);
+  assert.equal(s.batch.phase, 'completed', JSON.stringify(s.batch.error));
   assert.equal(s.batch.summary.reported, 2);
-  assert.equal(s.batch.strategy, 'one-star-all');
+  assert.equal(s.batch.strategy, 'unconditional');
   assert.ok(s.submissions.every(rec => rec.value === reportCopy && rec.star === 1));
   assert.equal(await page.evaluate(() => sessionStorage.getItem('pdd-evaluation-helper:pending:v1')), null);
 });
@@ -238,9 +263,9 @@ test('普通按钮和特殊按钮分别启动各自策略，未实现悬停提�
   await p.locator('#mode-report').click();
   await p.locator('#report-n').fill('1');
   assert.equal(await p.locator('#report-run-once').getAttribute('title'), null);
-  await p.locator('#report-one-star').click();
+  await p.locator('#report-unconditional').click();
   await page.waitForFunction(() => window.PDDEvaluationHelper.readReportBatch()?.phase === 'completed');
-  assert.equal((await state(page)).batch.strategy, 'one-star-all');
+  assert.equal((await state(page)).batch.strategy, 'unconditional');
   await p.locator('#report-run-once').click();
   await page.waitForFunction(() => {
     const b = window.PDDEvaluationHelper.readReportBatch();
@@ -292,6 +317,15 @@ async function main() {
       } catch (error) {
         failures++;
         console.error(`FAIL ${item.name}\n${error.stack}`);
+        console.error('FAILURE STATE ' + JSON.stringify(await page.evaluate(() => ({
+          url: location.href, readyState: document.readyState,
+          batch: window.PDDEvaluationHelper?.readReportBatch(),
+          pending: sessionStorage.getItem('pdd-evaluation-helper:pending:v1'),
+          status: document.querySelector('#pdd-evaluation-helper-panel')?.shadowRoot
+            .querySelector('#report-status')?.textContent,
+          trace: sessionStorage.getItem('synthetic-nav-trace'),
+          submissions: window.sim?.submissions?.length,
+        })).catch(error => ({ error: error.message }))));
       } finally { await context.close(); }
     }
   } finally { await browser.close(); }

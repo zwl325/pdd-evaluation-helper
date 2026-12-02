@@ -8,10 +8,11 @@ const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const originalSource = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
 const source = process.env.PDD_PRODUCTION_TIMERS ? originalSource : originalSource
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const timeMarkup = '<span class="logic_replyTime_x">${rec.time}</span>';
 const otherTime = '2026-10-14 23:59:59';
 const followup = `<section><div>追加评价</div><div>另一次评价的内容</div>
@@ -29,7 +30,8 @@ const scenarios = [
   { name: '重复时间仅裁剪既有首尾空白',
     markup: timeMarkup + '<span class="logic_replyTime_copy"> \n${rec.time} \n</span>' },
   { name: '独立标注的追评时间不混入原始身份', markup: timeMarkup + followup },
-  { name: '商家回复容器的时间不混入原始身份', markup: timeMarkup + reply },
+  // 回复模式下，可见商家回复正文即已回复：本条只验证时间归属，提交期望按跳过处理（举报模式不受影响）。
+  { name: '商家回复容器的时间不混入原始身份', markup: timeMarkup + reply, skipReply: true },
   { name: '独立标注的商家回复时间不混入原始身份',
     markup: timeMarkup + reply.replace(' class="logic_replyWrapper_x"', '').replace('店铺回复内容', '商家回复') },
   { name: '嵌套元数据中的原始时间兼容且排除追评', markup: '<div>' + timeMarkup + '</div>' + followup },
@@ -136,17 +138,20 @@ async function main() {
             submissions: window.sim.submissions, original: window.sim.records[0] };
         }, mode);
         if (scenario.error) {
-          assert.equal(result.code, scenario.error, result.message);
+          assert.equal(result.ok, true, result.message);
+          assert.equal(state.batch.unreadableRows, 1);
+          assert.equal(state.batch.rowIssues[0].code, scenario.error);
           assert.equal(state.submissions.length, 0);
           assert.equal(state.batch.summary.checked, 0);
-          assert.equal(state.batch.error.details.stage, 'record_identity');
-          assert.equal(state.batch.error.details.field, 'time');
-          assert.equal(state.batch.error.details.order, state.original.order);
-          assert.equal(state.batch.error.details.goodsId, state.original.goodsId);
-          assert.equal(state.batch.error.details.selectedTime, null);
+          const { details } = state.batch.rowIssues[0];
+          assert.equal(details.stage, 'record_identity');
+          assert.equal(details.field, 'time');
+          assert.equal(details.order, state.original.order);
+          assert.equal(details.goodsId, state.original.goodsId);
+          assert.equal(details.selectedTime, null);
           if (scenario.error === 'RECORD_TIME_AMBIGUOUS') {
-            assert.equal(state.batch.error.details.values.length, 2);
-            assert.ok(state.batch.error.details.candidates.every(candidate => candidate.path && candidate.tag));
+            assert.equal(details.values.length, 2);
+            assert.ok(details.candidates.every(candidate => candidate.path && candidate.tag));
           }
           if (mode === 'report') {
             assert.equal(state.stats.uncertain, 0);
@@ -157,10 +162,11 @@ async function main() {
             page.evaluate(mode => window.PDDEvaluationHelper[
               mode === 'report' ? 'exportReportLedger' : 'exportLedger'](), mode)]);
           const exported = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
-          assert.deepEqual(exported.batch.error.details, state.batch.error.details);
+          assert.deepEqual(exported.batch.rowIssues, JSON.parse(JSON.stringify(state.batch.rowIssues)));
         } else {
           assert.equal(result.ok, true, `${result.code || ''}: ${result.message || ''}`);
-          const successes = scenario.skip ? 0 : scenario.full && mode === 'report' ? 2 : 1;
+          const skipped = scenario.skip || mode === 'reply' && scenario.skipReply;
+          const successes = skipped ? 0 : scenario.full && mode === 'report' ? 2 : 1;
           assert.equal(state.submissions.length, successes);
           assert.equal(state.batch.summary.checked, scenario.full ? mode === 'report' ? 4 : 2 : 1);
           const record = state.batch.records[0];
@@ -187,7 +193,7 @@ async function main() {
           }
         }
         if (scenario.additional !== undefined) {
-          const diagnostics = scenario.error ? state.batch.error.details : state.batch.records[0].timeDiagnostics;
+          const diagnostics = scenario.error ? state.batch.rowIssues[0].details : state.batch.records[0].timeDiagnostics;
           assert.equal(diagnostics.candidates.filter(candidate => candidate.role === 'additional_review').length,
             scenario.additional, '追评容器中的时间应有明确归属诊断');
         }
