@@ -1,6 +1,6 @@
 # PDD 评价自动回复与举报助手
 
-公开版 **2026-12-02.1**。脚本固定名称为 **PDD评价筛选助手**，面板显示版本和通道。公开命名空间、安装文件名和更新地址保持固定。
+公开版 **2026-12-02.3**。脚本固定名称为 **PDD评价筛选助手**，面板显示版本和通道。公开命名空间、安装文件名和更新地址保持固定。
 
 后续改进见 [TODO.md](TODO.md)，历史审查见 [REVIEW-NOTES.md](REVIEW-NOTES.md)。
 
@@ -324,7 +324,7 @@ window.PDDEvaluationHelper.saveTemplate('report', '平台审核组：请根据�
 
 `oneClickRun`和`startBatch`使用`n`和`goodsId`参数；旧版`expectedShop`已移除，旧调用传入该字段也不会再绑定店铺。接口返回Promise，错误带`code`。主动启动的导航任务有效期为2分钟，只消费一次；完整的旧版导航参数也能继续，旧店铺约束不再生效。`startOneStarReportBatch` 仍是无条件举报的旧别名，沿用同样的默认值和规则。执行后再次手动刷新不会自动重跑，已进入回复阶段的批次也不会自动恢复。
 
-## 远程自动更新
+## 安装与更新
 
 继续使用原生Tampermonkey更新源：
 
@@ -333,9 +333,10 @@ window.PDDEvaluationHelper.saveTemplate('report', '平台审核组：请根据�
 | `@updateURL` | [pdd-evaluation-filter.meta.js](https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.meta.js) |
 | `@downloadURL` | [pdd-evaluation-filter.user.js](https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.user.js) |
 
-从 GitHub 安装的正式版 `v2026-10-12.1` 至 `v2026-10-16.1`，包括 Release 的脚本附件，都可在原脚本上点击“检查更新”。如果扩展弹出更新确认，点击“更新”即可原位替换。扩展的自动检查周期由 Tampermonkey 设置决定。更新后刷新已打开的后台页面，确认面板显示 `2026-12-02.2 · 公开版`。
-
-如果旧副本使用本机 `127.0.0.1` 更新源或没有更新地址，先在 Tampermonkey 停用旧脚本，再使用上方公开安装链接。确认列表只启用了一个项目副本。继续使用原浏览器配置和站点存储可保留已有文案与台账。
+- **公开版 2026-12-02.3 起**：在任意商家后台页点面板版本旁的 **“更新脚本”**。它会在新标签页打开固定的公开 `.user.js` 地址，由 Tampermonkey 显示安装或更新确认。面板显示的是当前运行版本。确认完成后刷新商家后台页面，查看面板版本。
+- **此前安装的公开版**（含 GitHub Release 附件）：可先在 Tampermonkey 管理面板对原脚本点“检查更新”，也可使用上方公开安装链接。扩展的自动检查周期由 Tampermonkey 设置决定。
+- **首次从旧内部版切换到公开版**：在 Tampermonkey 管理面板先停用内部脚本（例如面板显示“内部测试”或更新源指向 `127.0.0.1` 的副本），再用上方公开安装链接安装 **PDD评价筛选助手**。内部版使用独立脚本身份和本地更新源，需要手动切换。确认该助手仅启用公开版，刷新后台页面，核对面板显示 `2026-12-02.3 · 公开版`。沿用原浏览器配置并保留站点存储，可继续使用原有兼容的本机文案与台账。
+- **Raw 无法访问时**：返回原商家后台标签页，点面板版本旁的 **“备用下载”**，在新标签页打开 [GitHub 最新正式发布](https://github.com/zwl325/pdd-evaluation-helper/releases/latest)。仍未安装公开版的用户可直接打开该发布页。在 Assets 中找到 `pdd-evaluation-filter.user.js` 并点击。若浏览器下载了文件，可在 Tampermonkey 管理面板的“实用工具”中导入该文件，核对版本后确认。
 
 ## 版本管理与发布
 
@@ -347,10 +348,10 @@ window.PDDEvaluationHelper.saveTemplate('report', '平台审核组：请根据�
 - 主脚本的`@version`和`Config.version`。
 - 用于更新检查的轻量`pdd-evaluation-filter.meta.js`。
 
-例如下次同日发布，运行以下命令；其他日期替换成当次发布版本：
+以本次发布为例，升版时运行以下命令。后续发布替换为当次版本：
 
 ```text
-node scripts/sync-metadata.cjs --version 2026-12-02.2
+node scripts/sync-metadata.cjs --version 2026-12-02.3
 node scripts/sync-metadata.cjs --check
 node tests/metadata.spec.cjs
 node --check pdd-evaluation-filter.user.js
@@ -362,6 +363,7 @@ node --check pdd-evaluation-filter.user.js
 
 ```text
 node tests/filter-helper.spec.cjs
+node tests/panel-update.spec.cjs
 node tests/batch-workflow.spec.cjs
 node tests/report-workflow.spec.cjs
 node tests/report-batch-reset.spec.cjs
@@ -377,7 +379,7 @@ node tests/document-start.spec.cjs
 node tests/recovery.spec.cjs
 ```
 
-更新 [CHANGELOG.md](CHANGELOG.md)，在发布分支开 PR。合入 `main` 即启用公开更新源，因此先在隔离浏览器验证旧正式版更新、内部版手动迁移及台账兼容。合入后，从固定地址回读两个文件的版本和哈希，再用对应提交创建 `v<@version>` 标签和 GitHub Release，上传同一提交的主脚本和元数据。修正版使用递增版本号。
+更新 [CHANGELOG.md](CHANGELOG.md)，在发布分支开 PR。合入 `main` 即启用公开更新源，因此先在隔离浏览器验证面板安装确认和备用下载跳转、旧正式版更新、内部版手动切换及台账兼容。合入后，从固定地址回读两个文件的版本和哈希，再用对应提交创建 `v<@version>` 标签和 GitHub Release，上传同一提交的主脚本和元数据。修正版使用递增版本号。
 
 GitHub Actions 检查语法、公开更新头、版本工具、本地更新服务和查询观察器。浏览器套件使用合成页面，单独运行。内部更新工具保留在 `scripts/`，只用于独立的 `test/slow-pc-startup` 检出和匹配的内部脚本。内部检出使用 `internal-update.json`，样例配置为 `internal-update.example.json`。公开检出直接使用固定 GitHub 地址。
 
