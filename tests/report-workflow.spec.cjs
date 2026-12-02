@@ -82,7 +82,7 @@ async function main() {
     assert.equal(await p.locator('#report-goods').inputValue(), '8001');
     assert.equal(await p.locator('#report-details').getAttribute('open'), '');
     await p.locator('#report-refresh').click();
-    assert.match(await p.locator('#report-inspection').innerText(), /累计确认举报0条/);
+    assert.match(await p.locator('#report-inspection').innerText(), /普通举报台账：累计确认0条；待核验0条/);
     const s = await state(page);
     assert.deepEqual([s.queries.length, s.opens.length, s.submissions.length, s.filterClicks.length], [0, 0, 0, 0]);
   });
