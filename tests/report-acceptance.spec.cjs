@@ -9,10 +9,11 @@ const root = path.resolve(__dirname, '..');
 const fixture = fs.readFileSync(path.join(__dirname, 'report-fixture.html'), 'utf8');
 const originalSource = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
 const source = process.env.PDD_PRODUCTION_TIMERS ? originalSource : originalSource
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const template = '该用户未填写文字评价';
 const run = (page, options = { n: 1 }) => page.evaluate(options =>
   window.PDDEvaluationHelper.startReportBatch(options).catch(error => ({
@@ -83,10 +84,11 @@ async function main() {
       const s = await state(page);
       assert.deepEqual([s.stats.confirmed, s.stats.uncertain], [0, 1]);
       assert.equal(s.submissions.length, 1);
-      const diagnostics = s.journal.attempts[0].submissionDiagnostics;
+      const diagnostics = s.batch.records[0].submissionDiagnostics;
+      const { rowDOM, ...longTermDiagnostics } = diagnostics;
       assert.equal(diagnostics.stage, 'after_submit');
       assert.equal(diagnostics.waitError.code, 'TIMEOUT');
-      assert.deepEqual(s.batch.records[0].submissionDiagnostics, diagnostics);
+      assert.deepEqual(s.journal.attempts[0].submissionDiagnostics, longTermDiagnostics);
       if (scenario === 'failed') assert.ok(diagnostics.notices.includes('举报未受理，请稍后核实'));
       if (scenario === 'keep-modal') {
         assert.equal(s.batch.error.details.modalCount, 1);
@@ -95,7 +97,7 @@ async function main() {
       const [download] = await Promise.all([page.waitForEvent('download'),
         page.evaluate(() => window.PDDEvaluationHelper.exportReportLedger())]);
       const exported = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
-      assert.deepEqual(exported.journal.attempts[0].submissionDiagnostics, diagnostics);
+      assert.deepEqual(exported.journal.attempts[0].submissionDiagnostics, longTermDiagnostics);
       assert.deepEqual(exported.batch.records[0].submissionDiagnostics, diagnostics);
     });
   }
@@ -218,8 +220,15 @@ async function main() {
         .addEventListener('click', () => { document.querySelector('#query').disabled = true; });
       window.renderFixture();
     });
-    assert.equal((await run(page, { n: 2 })).code, 'QUERY_DISABLED');
+    // 内部20.1起先有界等待按钮可用；持续禁用的结果是TIMEOUT，不再直接QUERY_DISABLED。
+    const result = await run(page, { n: 2 });
+    assert.equal(result.code, 'TIMEOUT');
     const s = await state(page);
+    assert.match(s.batch.error.details.wait.description, /等待查询按钮可操作/);
+    assert.deepEqual(s.queries.map(query => query.star), [1]);
+    assert.equal(s.batch.error.details.reasonCode, 'QUERY_REQUEST_NOT_OBSERVED');
+    assert.equal(s.batch.error.details.query.clicks, 0);
+    assert.equal(s.batch.error.details.query.transport.observed, false);
     assert.equal(s.batch.summary.reported, 0);
     assert.equal(s.batch.reconciled.length, 1);
     assert.deepEqual([s.stats.confirmed, s.stats.uncertain], [1, 1]);
@@ -240,7 +249,7 @@ async function main() {
   });
   test('旧历史核验查询无完成证据时停止，原未知历史不改写且零提交', async page => {
     await seedUnknown(page);
-    const before = await page.evaluate(() => localStorage.getItem('pdd-evaluation-helper:reports:v1'));
+    const before = await page.evaluate(() => window.PDDEvaluationHelper.readReportJournal());
     await page.evaluate(() => {
       document.querySelector('#query').addEventListener('click', event => event.stopImmediatePropagation(), true);
     });
@@ -248,7 +257,7 @@ async function main() {
     const s = await state(page);
     assert.equal(s.submissions.length, 0);
     assert.equal(s.stats.uncertain, 1);
-    assert.equal(await page.evaluate(() => localStorage.getItem('pdd-evaluation-helper:reports:v1')), before);
+    assert.deepEqual(s.journal, before);
     assert.ok(s.filterClicks.includes('1星'));
   });
   test('历史恢复不抵扣目标1，继续新增1次提交', async page => {
@@ -329,10 +338,10 @@ async function main() {
   test('恢复台账持久化失败时查询1星后仍不提交', async page => {
     await seedUnknown(page);
     await page.evaluate(() => {
-      const original = Storage.prototype.setItem;
-      Storage.prototype.setItem = function(key, value) {
-        if (key === 'pdd-evaluation-helper:reports:v1') throw new Error('synthetic storage failure');
-        return original.call(this, key, value);
+      const original = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(row) {
+        if (this.name === 'attempts') throw new Error('synthetic storage failure');
+        return original.apply(this, arguments);
       };
     });
     assert.equal((await run(page)).code, 'STORAGE_UNAVAILABLE');

@@ -8,10 +8,11 @@ const root = path.resolve(__dirname, '..');
 const fixture = fs.readFileSync(path.join(__dirname, 'batch-fixture.html'), 'utf8');
 const originalSource = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
 const source = process.env.PDD_PRODUCTION_TIMERS ? originalSource : originalSource
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const replyText = '小店每天最开心的事莫过于看到亲的好评，亲的好评就像是清泉一样滋润我们的心田，小店会更加的珍惜亲的好评，不断的改进自己，完善自己，力求让小店的服务做得更好，店铺做得更大，也是为了让亲能够更好的买到自己的喜欢的宝贝。你的好评就是对我们最大的肯定和鼓励，希望亲再次关顾我们的店铺，检验小店的进步。';
 const run = (page, options = {}) => page.evaluate(options =>
   window.PDDEvaluationHelper.startBatch(options).catch(error => ({ ok: false, code: error.code, message: error.message })), options);
@@ -192,8 +193,11 @@ async function main() {
     assert.equal((await run(page)).code, 'DUPLICATE_RECORD');
     assert.equal((await state(page)).submissions.length, 0);
   });
-  test('身份时间不完整时停止', 'bad-time', async page => {
-    assert.equal((await run(page, { n: 1 })).code, 'INCOMPLETE_RECORD');
+  test('跳过时间不完整的评价并检查同页可识别记录', 'bad-time', async page => {
+    const result = await run(page, { n: 1 });
+    assert.equal(result.ok, true);
+    assert.equal(result.batch.rowIssues[0].code, 'INCOMPLETE_RECORD');
+    assert.equal(result.checked, 1);
     assert.equal((await state(page)).submissions.length, 0);
   });
   test('店铺页头无法识别也正常查询和回复，店铺只作可选备注', 'bad-shop', async page => {
@@ -256,39 +260,43 @@ async function main() {
     assert.equal((await run(page, { n: 1 })).code, 'EXISTING_REPLY_TEXT');
     assert.equal((await state(page)).submissions.length, 0);
   });
-  test('受控文本框拒绝输入时不提交', 'text-rejected', async page => {
-    assert.equal((await run(page, { n: 1 })).code, 'TIMEOUT');
+  test('受控文本框拒绝输入时有限恢复后跳过且不提交', 'text-rejected', async page => {
+    const result = await run(page, { n: 1 });
+    assert.equal(result.ok, true);
+    assert.equal(result.batch.records[0].status, 'skipped_pre_submit_failure');
+    assert.equal(result.batch.records[0].error.code, 'TIMEOUT');
     assert.equal((await state(page)).submissions.length, 0);
   });
   test('商品ID组件拒绝输入时不查询', 'goods-rejected', async page => {
     assert.equal((await run(page, { n: 1 })).code, 'TIMEOUT');
     assert.equal((await state(page)).queries, 0);
   });
-  test('弹框关闭不算成功；未知提交锁住后续批次', 'unknown', async page => {
+  test('弹框关闭不算成功；隔离未知后继续且下次运行不重发', 'unknown', async page => {
     const first = await run(page, { n: 3 });
-    assert.equal(first.code, 'SUBMITTED_UNVERIFIED');
+    assert.equal(first.ok, true);
+    assert.equal(first.pending, 2);
     let s = await state(page);
-    assert.equal(s.submissions.length, 1);
+    assert.equal(s.submissions.length, 2);
     assert.equal(s.batch.records[0].status, 'submitted_unverified');
-    assert.equal((await run(page, { n: 1 })).code, 'UNRESOLVED_HISTORY');
+    assert.equal((await run(page, { n: 1 })).skippedPending, 1);
     s = await state(page);
-    assert.equal(s.submissions.length, 1);
+    assert.equal(s.submissions.length, 2);
     assert.equal(s.queries, 2, '先查询，再逐条核验未知历史');
   });
   test('旧成功提示不能确认本次未验证提交', 'stale-toast', async page => {
-    assert.equal((await run(page, { n: 1 })).code, 'SUBMITTED_UNVERIFIED');
+    assert.equal((await run(page, { n: 1 })).pending, 1);
     assert.equal((await state(page)).submissions.length, 1);
   });
-  test('未知提交刷新后继续阻塞，安装不自动重跑', 'unknown', async page => {
-    assert.equal((await run(page, { n: 1 })).code, 'SUBMITTED_UNVERIFIED');
+  test('未知提交刷新后按身份跳过，安装不自动重跑', 'unknown', async page => {
+    assert.equal((await run(page, { n: 1 })).pending, 1);
     await page.reload();
     await page.addScriptTag({ content: source });
     assert.equal((await state(page)).queries, 0);
-    assert.equal((await run(page, { n: 1 })).code, 'UNRESOLVED_HISTORY');
+    assert.equal((await run(page, { n: 1 })).skippedPending, 1);
     assert.equal((await state(page)).submissions.length, 0);
   });
   test('人工明确核验后解除阻塞并保留历史证据', 'unknown', async page => {
-    assert.equal((await run(page, { n: 1 })).code, 'SUBMITTED_UNVERIFIED');
+    assert.equal((await run(page, { n: 1 })).pending, 1);
     await page.evaluate(() => document.getElementById('shop-header').remove());
     const entry = await page.evaluate(() => {
       const journal = window.PDDEvaluationHelper.readSubmissionJournal();
@@ -333,7 +341,7 @@ async function main() {
     assert.equal(await page.evaluate(key =>
       window.PDDEvaluationHelper.readSubmissionJournal().entries[key].evidence, oldKey), 'legacy_success');
   });
-  test('逐条遇到旧版未知提交时停止，保留前面已成功的回复', 'normal', async page => {
+  test('逐条遇到旧版未知提交时跳过，保留前面已成功的回复', 'normal', async page => {
     await page.evaluate(() => {
       const rec = window.sim.records[2];
       const key = JSON.stringify(['旧测试店铺', rec.order, rec.goodsId, rec.time]);
@@ -342,13 +350,13 @@ async function main() {
           time: rec.time, status: 'submitted_unverified' } } }));
       document.getElementById('shop-header').remove();
     });
-    assert.equal((await run(page, { n: 3 })).code, 'UNRESOLVED_HISTORY');
+    assert.equal((await run(page, { n: 3 })).skippedPending, 1);
     const s = await state(page);
     assert.equal(s.queries, 1);
     assert.equal(s.batch.records.length, 3);
     assert.equal(s.opens.length, 1);
     assert.deepEqual(s.submissions.map(rec => rec.order), ['990000-000000001']);
-    assert.deepEqual(s.batch.summary, { checked: 3, replied: 1, skipped: 1 });
+    assert.deepEqual(s.batch.summary, { checked: 3, replied: 1, skipped: 2 });
   });
   test('其他店铺或其他订单的未知历史不阻止当前记录', 'normal', async page => {
     await page.evaluate(() => {
@@ -367,14 +375,14 @@ async function main() {
     assert.equal(entries.filter(entry => entry.status === 'confirmed').length, 1);
   });
   test('旧台账核验为未回复后可重新发送，保留旧条目和人工核验历史', 'normal', async page => {
-    const oldKey = await page.evaluate(() => {
+    const oldKey = await page.evaluate(async () => {
       const rec = window.sim.records[0];
       const key = JSON.stringify(['旧测试店铺', rec.order, rec.goodsId, rec.time]);
       localStorage.setItem('pdd-evaluation-helper:submissions:v1', JSON.stringify({ schema: 1,
         entries: { [key]: { key, shop: '旧测试店铺', order: rec.order, goodsId: rec.goodsId,
           time: rec.time, status: 'submitted_unverified', history: [] } } }));
       document.getElementById('shop-header').remove();
-      window.PDDEvaluationHelper.resolveSubmission(key, 'not_replied_user_verified', '离线核验：确实未回复');
+      await window.PDDEvaluationHelper.resolveSubmission(key, 'not_replied_user_verified', '离线核验：确实未回复');
       return key;
     });
     const result = await run(page, { n: 1 });
@@ -387,10 +395,12 @@ async function main() {
   });
   test('持久化失败时不发出提交', 'normal', async page => {
     await page.evaluate(() => {
-      const original = Storage.prototype.setItem;
-      Storage.prototype.setItem = function(key, value) {
-        if (key.includes(':submissions:')) throw new Error('quota test');
-        return original.call(this, key, value);
+      const original = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(value, ...args) {
+        if (this.name === 'attempts' && value.entry?.status === 'submitting') {
+          throw new DOMException('Synthetic durable storage failure', 'QuotaExceededError');
+        }
+        return original.call(this, value, ...args);
       };
     });
     assert.equal((await run(page, { n: 1 })).code, 'STORAGE_UNAVAILABLE');
@@ -402,7 +412,7 @@ async function main() {
     });
     await page.waitForFunction(() => window.sim.submissions.length === 1);
     await page.evaluate(() => window.PDDEvaluationHelper.cancel());
-    assert.equal((await page.evaluate(() => window.pending)).code, 'SUBMITTED_UNVERIFIED');
+    assert.equal((await page.evaluate(() => window.pending)).code, 'CANCELLED');
     assert.equal((await state(page)).submissions.length, 1);
   });
   test('急停查询等待立即结束批次，没有回复或提交台账', 'query-noop', async page => {
@@ -468,7 +478,7 @@ async function main() {
     });
     await page.waitForFunction(() => window.sim.submissions.length === 1);
     await page.locator('#pdd-evaluation-helper-panel').locator('#stop').click();
-    assert.equal((await page.evaluate(() => window.pending)).code, 'SUBMITTED_UNVERIFIED');
+    assert.equal((await page.evaluate(() => window.pending)).code, 'CANCELLED');
     const s = await state(page);
     assert.equal(s.submissions.length, 1);
     assert.equal(s.batch.phase, 'stopped');
@@ -476,7 +486,7 @@ async function main() {
     const entries = await page.evaluate(() => Object.values(window.PDDEvaluationHelper.readSubmissionJournal().entries));
     assert.equal(entries.length, 1);
     assert.equal(entries[0].status, 'submitted_unverified');
-    assert.equal((await run(page, { n: 1 })).code, 'UNRESOLVED_HISTORY');
+    assert.equal((await run(page, { n: 1 })).skippedPending, 1);
     assert.equal((await state(page)).submissions.length, 1);
   });
   test('批次执行锁阻止独立筛选并发', 'normal', async page => {

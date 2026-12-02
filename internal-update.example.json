@@ -1,0 +1,10 @@
+{
+  "channel": "internal",
+  "branch": "test/slow-pc-startup",
+  "baseVersion": "2026-10-16.1",
+  "name": "PDD评价筛选助手",
+  "namespace": "urn:local:pdd:evaluation-helper:internal:slow-pc-startup",
+  "baseURL": "http://127.0.0.1:18765/test/slow-pc-startup/",
+  "listenHost": "127.0.0.1",
+  "listenPort": 18765
+}

@@ -8,10 +8,11 @@ const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const originalSource = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
 const source = process.env.PDD_PRODUCTION_TIMERS ? originalSource : originalSource
-  .replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1000,')
-  .replace('resultTimeoutMs: 15000,', 'resultTimeoutMs: 1600,')
+  .replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1000,')
+  .replace(/resultTimeoutMs: \d+,/, 'resultTimeoutMs: 1600,')
   .replace('resultStableMs: 800,', 'resultStableMs: 120,')
-  .replace('submissionTimeoutMs: 15000,', 'submissionTimeoutMs: 1000,');
+  .replace(/submissionTimeoutMs: \d+,/, 'submissionTimeoutMs: 1000,');
 const cases = [];
 const test = (name, mode, fn) => cases.push({ name: `${mode}: ${name}`, mode, fn });
 const run = (page, mode, options = { n: 1 }) => page.evaluate(({ mode, options }) =>
@@ -149,7 +150,10 @@ for (const mode of ['reply', 'report']) {
       const [download] = await Promise.all([page.waitForEvent('download'),
         page.evaluate(mode => window.PDDEvaluationHelper[mode === 'report' ? 'exportReportLedger' : 'exportLedger'](), mode)]);
       const exported = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
-      assert.deepEqual(exported.batch.error.details, details);
+      assert.equal(exported.batch.error.code, result.code);
+      // 回复批次的内存快照可能有值为 undefined 的属性，JSON 导出会省略它们。
+      const expectedDetails = mode === 'reply' ? JSON.parse(JSON.stringify(details)) : details;
+      assert.deepEqual(exported.batch.error.details, expectedDetails);
     });
   }
 }

@@ -8,7 +8,8 @@ const { chromium } = require(process.env.PDD_PLAYWRIGHT_MODULE || 'playwright');
 const directory = path.resolve(__dirname, '..');
 const originalSource = fs.readFileSync(path.join(directory, 'pdd-evaluation-filter.user.js'), 'utf8');
 // 保留300ms稳定窗口，只缩短失败用例的超时。
-const source = originalSource.replace('actionTimeoutMs: 6000,', 'actionTimeoutMs: 1200,');
+const source = originalSource.replace(/pollMs: \d+,/, 'pollMs: 100,')
+  .replace(/actionTimeoutMs: \d+,/, 'actionTimeoutMs: 1200,');
 const fixture = fs.readFileSync(path.join(__dirname, 'fixture.html'), 'utf8');
 
 async function main() {
@@ -74,16 +75,16 @@ async function main() {
     assert.deepEqual(await counts(page), expectedCounts(0, 0, 0));
   });
   test('禁用目标不点击', 'disabled', async page => {
-    assert.equal((await selectAll(page)).code, 'DISABLED_TARGET');
+    assert.equal((await selectAll(page)).code, 'TIMEOUT');
     assert.deepEqual(await counts(page), expectedCounts(0, 0, 0));
   });
   test('一项禁用不阻止其他独立筛选接口', 'disabled', async page => {
     assert.equal((await page.evaluate(() => window.PDDEvaluationHelper.select('5星'))).ok, true);
     assert.deepEqual(await counts(page), expectedCounts(0, 1, 0));
   });
-  test('页面忽略click时超时且不重试或继续后续项目', 'noop', async page => {
+  test('页面忽略click时最多三次，超时后不继续后续项目', 'noop', async page => {
     assert.equal((await selectAll(page)).code, 'TIMEOUT');
-    assert.deepEqual(await counts(page), expectedCounts(1, 0, 0));
+    assert.deepEqual(await counts(page), expectedCounts(3, 0, 0));
   });
   test('4星与5星互斥时联合核验失败', 'exclusive', async page => {
     const result = await selectAll(page);
@@ -187,6 +188,12 @@ async function main() {
     assert.deepEqual(await counts(page), expectedCounts(0, 0, 0));
   });
   test('拖动标题栏移动面板，屏幕边缘限制位置，刷新保存布局', 'normal', async page => {
+    // 调整视口后等待resize布局完成，再测量拖动起点，避免使用调整前的坐标。
+    await page.setViewportSize({ width: 1180, height: 1400 });
+    await page.waitForFunction(() => {
+      const rect = document.querySelector('#pdd-evaluation-helper-panel').getBoundingClientRect();
+      return Math.abs(rect.bottom - (innerHeight - 24)) < 2;
+    });
     const panel = page.locator('#pdd-evaluation-helper-panel');
     const before = await panel.boundingBox();
     const header = await panel.locator('#drag-handle strong').boundingBox();
@@ -195,8 +202,8 @@ async function main() {
     await page.mouse.move(header.x - 250, header.y - 200, { steps: 8 });
     await page.mouse.up();
     const moved = await panel.boundingBox();
-    assert.ok(moved.x < before.x - 150);
-    assert.ok(moved.y < before.y - 100);
+    assert.ok(moved.x < before.x - 150, JSON.stringify({ before, header, moved }));
+    assert.ok(moved.y < before.y - 100, JSON.stringify({ before, header, moved }));
     await panel.locator('#collapse').click();
     const saved = await panel.boundingBox();
     await page.reload();

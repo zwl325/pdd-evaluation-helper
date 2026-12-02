@@ -9,6 +9,16 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const sourcePath = path.join(root, 'pdd-evaluation-filter.user.js');
 const metadataPath = path.join(root, 'pdd-evaluation-filter.meta.js');
+const channelPath = path.join(root, 'internal-update.json');
+const channel = fs.existsSync(channelPath) ? JSON.parse(fs.readFileSync(channelPath, 'utf8')) : null;
+const internal = channel?.channel === 'internal';
+if (channel) {
+  assert.ok(internal && channel.branch === 'test/slow-pc-startup', '只支持指定本地测试分支');
+  const base = new URL(channel.baseURL);
+  assert.ok(['http:', 'https:'].includes(base.protocol) && !base.username && !base.password &&
+    !base.search && !base.hash && base.pathname.endsWith('/'), 'baseURL必须是无凭据、无查询参数且以/结尾的HTTP地址');
+  assert.equal(channel.namespace, 'urn:local:pdd:evaluation-helper:internal:slow-pc-startup');
+}
 let source = fs.readFileSync(sourcePath, 'utf8').replace(/\r\n/g, '\n');
 const header = source.match(/^\/\/ ==UserScript==\n[\s\S]*?^\/\/ ==\/UserScript==\n/m)?.[0];
 assert.ok(header, '主脚本必须含完整userscript元数据块');
@@ -55,16 +65,30 @@ if (requested) {
   assert.ok(higherVersion(requested, currentVersion), '新版本必须严格大于当前@version，禁止同版重发或降版');
 }
 value('name'); // 同样拒绝重复或缺失@name。
-assert.equal(value('namespace'), 'urn:local:pdd:evaluation-helper', '保持既有命名空间');
-assert.equal(value('updateURL'),
-  'https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.meta.js');
-assert.equal(value('downloadURL'),
-  'https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.user.js');
+assert.equal(value('namespace'), internal ? channel.namespace : 'urn:local:pdd:evaluation-helper',
+  '保持当前通道的独立命名空间');
+const expectedChannel = internal ? 'internal' : 'public';
+const expectedBranch = internal ? channel.branch : 'main';
+for (const [key, expected] of [['channel', expectedChannel], ['branch', expectedBranch]]) {
+  const configured = [...source.matchAll(new RegExp(`^\\s+${key}: '([^']+)',?$`, 'gm'))];
+  assert.equal(configured.length, 1, `Config.${key}必须且只能出现一次`);
+  assert.equal(configured[0][1], expected, `Config.${key}与更新通道不一致`);
+}
+const updateURL = internal ? new URL('pdd-evaluation-filter.meta.js', channel.baseURL).href
+  : 'https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.meta.js';
+const downloadURL = internal ? new URL('pdd-evaluation-filter.user.js', channel.baseURL).href
+  : 'https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.user.js';
+if (!internal || check) {
+  assert.equal(value('updateURL'), updateURL);
+  assert.equal(value('downloadURL'), downloadURL);
+}
 
-const name = `PDD评价筛选助手 v${version}`;
+const name = internal ? `${channel.name} v${version}` : 'PDD评价筛选助手';
 const nextHeader = header
   .replace(/^\/\/ @name\s+.+$/m, `// @name         ${name}`)
-  .replace(/^\/\/ @version\s+.+$/m, `// @version      ${version}`);
+  .replace(/^\/\/ @version\s+.+$/m, `// @version      ${version}`)
+  .replace(/^\/\/ @updateURL\s+.+$/m, `// @updateURL    ${updateURL}`)
+  .replace(/^\/\/ @downloadURL\s+.+$/m, `// @downloadURL  ${downloadURL}`);
 source = source.replace(header, nextHeader);
 const runtimePattern = /^(\s+version: ')[^']+(',)$/gm;
 assert.equal([...source.matchAll(runtimePattern)].length, 1, 'Config.version必须且只能出现一次');

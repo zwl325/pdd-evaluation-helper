@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { prepareInternalUpdateFixture } = require('./internal-update-fixture.cjs');
 const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'pdd-evaluation-filter.user.js'), 'utf8');
 const script = fs.readFileSync(path.join(root, 'scripts/sync-metadata.cjs'), 'utf8');
@@ -63,7 +64,7 @@ test('修复名称和运行时版本不同步，元数据从主脚本生成', di
   assert.equal(read(directory), broken, '检查模式不能偷偷修复');
   command(directory);
   command(directory, ['--check']);
-  assert.match(read(directory), new RegExp(`@name\\s+PDD评价筛选助手 v${baseVersion.replace(/\./g, '\\.')}`));
+  assert.equal(headerOf(read(directory)).match(/^\/\/ @name\s+(.+)$/m)[1], 'PDD评价筛选助手');
   assert.equal(headerOf(read(directory)),
     fs.readFileSync(path.join(directory, 'pdd-evaluation-filter.meta.js'), 'utf8'));
 });
@@ -120,12 +121,37 @@ test('错误参数及检查模式混用升版参数被拒绝', directory => {
     command(directory, args, false);
   }
 });
-test('升版只更改名称、@version和Config.version，业务正文保持原样', directory => {
+test('公开升版保持固定名称且只更改@version和Config.version', directory => {
   const before = read(directory);
   command(directory, ['--version', '2099-01-01.1']);
-  const clean = value => value.replace(/^\/\/ @name\s+.+$/m, '')
-    .replace(/^\/\/ @version\s+.+$/m, '').replace(/version: '[^']+',/, '');
+  const clean = value => value.replace(/^\/\/ @version\s+.+$/m, '').replace(/version: '[^']+',/, '');
   assert.equal(clean(read(directory)), clean(before));
 });
 
-console.log(`METADATA RESULT ${passed}/10 passed`);
+test('内部更新地址可配置，检查不隐式改写且同步后仅改变更新地址', directory => {
+  prepareInternalUpdateFixture(directory);
+  const filename = path.join(directory, 'internal-update.json');
+  const configured = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  configured.baseURL = 'http://127.0.0.1:18766/test/slow-pc-startup/';
+  fs.writeFileSync(filename, JSON.stringify(configured));
+  const before = read(directory);
+  command(directory, ['--check'], false);
+  assert.equal(read(directory), before);
+  command(directory);
+  command(directory, ['--check']);
+  assert.ok(read(directory).includes('// @updateURL    http://127.0.0.1:18766/test/slow-pc-startup/pdd-evaluation-filter.meta.js'));
+  const clean = value => value.replace(/^\/\/ @(?:updateURL|downloadURL)\s+.+$/gm, '');
+  assert.equal(clean(read(directory)), clean(before));
+});
+
+test('公开元数据拒绝内部运行时或分支', directory => {
+  for (const [field, value] of [["channel: 'public'", "channel: 'internal'"], ["branch: 'main'", "branch: 'test'"]]) {
+    const changed = source.replace(field, value);
+    assert.notEqual(changed, source);
+    fs.writeFileSync(path.join(directory, 'pdd-evaluation-filter.user.js'), changed);
+    command(directory, ['--check'], false);
+    assert.equal(read(directory), changed);
+  }
+});
+
+console.log(`METADATA RESULT ${passed}/12 passed`);

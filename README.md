@@ -1,8 +1,8 @@
 # PDD 评价自动回复与举报助手
 
-版本：**2026-10-16.1**。脚本名称为 **PDD评价筛选助手 v2026-10-16.1**。名称中的版本随发布同步生成；`@namespace`、安装文件名及更新地址保持固定。
+公开版 **2026-12-02.1**。脚本固定名称为 **PDD评价筛选助手**，面板显示版本和通道。公开命名空间、安装文件名和更新地址保持固定。
 
-UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 bug 与隐患检查见 [REVIEW-NOTES.md](REVIEW-NOTES.md)，其中两项 P1 风险仍待处理。
+后续改进见 [TODO.md](TODO.md)，历史审查见 [REVIEW-NOTES.md](REVIEW-NOTES.md)。
 
 公开仓库：[zwl325/pdd-evaluation-helper](https://github.com/zwl325/pdd-evaluation-helper)。
 
@@ -32,7 +32,7 @@ UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 
 
 回复状态区持续显示筛选是否就绪、批次阶段、已检查数、确认回复数、跳过数和停止原因；有未确认提交时另行提示待核验数量。读取一条新的评价身份时检查数加1，成功证据确认后回复数加1；未确认提交不算成功回复。
 
-业务区保留一键运行、急停、检查状态、导出本机台账和文案展开入口；N和商品ID仍为可选输入。标题栏新增收起和最小化，紧凑状态另有恢复入口与急停。没有重新加入三个独立筛选按钮或星级徽标。所有急停按钮与本页取消API共用同一入口，只终止后续动作。发出提交后取消、超时或失去页面状态，会留下未知提交台账，阻止同一身份自动重发。急停不会强制终止浏览器已经发出的导航；若取消离页确认或跳转未完成，15秒后清除待执行任务并恢复源页面按钮。任务清除失败时提示修复存储后再次急停，不能在交接标记未清除时重复启动。
+业务区保留一键运行、急停、检查状态、导出本机台账和文案展开入口；N和商品ID仍为可选输入。标题栏新增收起和最小化，紧凑状态另有恢复入口与急停。没有重新加入三个独立筛选按钮或星级徽标。所有急停按钮与本页取消API共用同一入口，只终止后续动作。发出提交后取消、超时或失去页面状态，会留下未知提交台账，阻止同一身份自动重发。急停不会强制终止浏览器已经发出的导航；若取消离页确认或跳转未完成，约45秒后尝试清除待执行任务并恢复源页面按钮。任务清除失败时提示修复存储后再次急停，不能在交接标记未清除时重复启动。
 
 ## 自动举报差评
 
@@ -41,13 +41,15 @@ UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 
 | 入口 | 查询顺序 | 正文规则 | 结束条件 |
 | --- | --- | --- | --- |
 | 一键运行 | 1星→2星→3星 | 完全等于“该用户未填写文字评价” | 达到成功数量，或三个星级全部处理完 |
-| 无条件举报1星 | 仅1星，按需翻页 | 任何可读取的原评价正文，包含有文字评价 | 达到成功数量，或1星全部处理完；不进入2／3星 |
+| 无条件举报 | 1星→2星→3星 | 任何可读取的原评价正文，包含有文字评价 | 达到成功数量，或三个星级全部处理完 |
 
 两个入口使用同一举报数量和可选商品ID、已保存举报文案、本机历史和互斥锁，均支持评价页直接运行及从其他后台页同标签跳转。特殊按钮的执行策略通过导航交接保留，不能在跳转后退回普通规则。
 
 普通模式当前星级处理完且成功数量未达到时才进入下一个星级。所有结果已处理、都已举报或没有符合条件的新记录时正常完成，显示“结果已全部处理，暂无需要处理的评价”，同时显示实际成功／检查／跳过数量。结果不足时不为了凑数循环重复举报。
 
-运行保留页面日期条件，商品ID只使用本次指定值；留空清除残留ID。订单或关键词残留时停止。通过订单号、商品ID和原始评价时间去重，页面已举报或本机已确认历史均跳过，不计新成功。成功后列表收缩时返回前页扫描，达到目标立即结束。
+举报按星级扫描到实际末页或本次成功目标。已处理与待处理记录可以混排，无法核验身份的单条单独记录并跳过。单条举报原因持续禁用时，安全关闭本次弹框并跳过。连续两条待举报评价的同一原因持续不可用时暂停本批，恢复可选会清除连续记录。举报弹框、页面通知或可关联的提交响应一旦明确提示当日限额，立即停批。点击过提交且未确认受理的评价保留防重记录。
+
+运行保留页面日期条件，商品ID只使用本次指定值；留空清除残留ID。订单或关键词残留时停止。通过订单号、商品ID和原始评价时间去重，页面已举报或本机已确认历史均跳过，不计新成功。成功提交后不强制返回前页；当前页重绘会继续扫描，并以记录身份去重和重复页签名检测避免漏查或误判完成。
 
 每条提交仍核对列表身份、完整原文和当前星级；在该记录内点击举报，等待唯一“举报该评价”弹框的原文／星级稳定。特殊模式扩大可处理正文范围，但仍要求弹框正文等于本条记录原文，不能提交另一条评价。选择“同行恶意差评”，填写本次文案快照并核验20～500字、选中状态、原生input/change输入和reason_type=8，再写入台账并只提交一次。
 
@@ -59,7 +61,7 @@ UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 
 
 从2026-10-15.4开始，每次启动有效举报任务都生成新批次，成功、检查、跳过、本次待核验数量从0开始；旧批次的记录、错误和结束原因不进入新批次。面板分别显示本次计数和历史台账，历史待核验不再把新批次标为错误或阻止启动。指定本次目标5，就只按本次新提交且确认成功的5条计数。
 
-普通入口始终按本次商品条件处理1→2→3星；“无条件举报1星”只处理1星。不会为核验旧历史扩大到全部商品、提前查询其他星级或另行翻页追查。不可见、其他商品或其他星级的旧未知保留原状，其他评价继续处理。
+两个举报入口都按本次商品条件处理1→2→3星；普通入口只匹配无文字评价，无条件入口正文不限。不会为核验旧历史扩大到全部商品、提前查询其他星级或另行追查不可见记录。不可见、其他商品或其他星级的旧未知保留原状，其他评价继续处理。
 
 正常遍历遇到同一身份的历史待核验时，只读核验当前记录；证据不足就标记`skipped_pending_history`并跳过，不重复举报、不增加成功数，其他记录继续。历史已确认或页面已举报也跳过。全部剩余结果都是历史待核验或已处理时正常结束，显示已全部处理，并说明跳过历史待核验的数量；这不表示待核验记录已经确认成功。
 
@@ -87,7 +89,7 @@ UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 
 
 ### 分页读取与诊断
 
-两种模式共用`ReviewPagination`。先核对唯一可见的`PGT_pagerItemActive`或`aria-current=page`标记，同时兼容交接目录历史DOM中的分页器属性`data-status="beast-core-pagination-10-1"`，其中10为每页条数、1为当前页。没有可见高亮标记时可依据该完整组件状态读取页码；两种证据同时存在时必须一致。
+两种模式共用`ReviewPagination`。先核对唯一可见的`PGT_pagerItemActive`或`aria-current=page`标记，同时兼容已知的分页器属性`data-status="beast-core-pagination-10-1"`，其中10为每页条数、1为当前页。没有可见高亮标记时可依据该完整组件状态读取页码；两种证据同时存在时必须一致。
 
 分页标记暂缺、冲突或分步绘制时先有界等待恢复；持续无法确认才暂停，不取第一个或猜测第一页。查询和翻页必须同时出现表格数据变化、表格重绘或明确加载周期，单纯更新样式或页码不足以结束等待。没有分页器时保留原单页流程。分页失败随两种模式的批次导出`error.details`，包含`stage=pagination`、原因、观察时间、分页器数量／可见性、组件状态、高亮候选，以及最多4个分页器各16000字符的`outerHTML`片段。
 
@@ -97,7 +99,7 @@ UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 
 
 2026-10-14.3新增共用`ReviewTime`模块，修复正文容器内多个可见`logic_replyTime`节点造成“评价时间：找到2个可见目标。”的问题。回复与举报使用相同规则：
 
-- 原始正文仍按交接清单读取`firstElementChild.innerText`；正文内部的时间样式节点不用于评价身份。
+- 原始正文读取`firstElementChild.innerText`；正文内部的时间样式节点不用于评价身份。
 - 排除位于`logic_replyWrapper`容器内的商家回复时间；2026-10-15.1依据现场候选诊断补充排除`logic_appendWrapper`追评容器内的时间，兼容CSS模块后缀及深层嵌套，无需首元素恰为独立“追评”标签。近似类名（如`logic_appendWrapperFake`）不构成归属证据。
 - 独立内容块以可见首元素精确标注“追评”“追加评价”或“商家回复”（可带冒号）时，继续排除其中的时间。不会用整条评价里出现这些词来判断。
 - 剩余候选均须符合既有时间格式；同一时间的兄弟或父子重复节点合并，保留原有首尾空白裁剪方式。两个不同时间不取第一个、不取最早或最晚，也不把分钟精度和秒精度自行合并。
@@ -111,7 +113,7 @@ UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 
 
 2026-10-14.1以弹框中可见的`star_filled` SVG数量读取评分，固定5个图标但仅部分高亮时可能误判。2026-10-14.2删除该计数方式：读取评分控件的明确数值（如存在`aria-valuenow`、`data-score`）、满星状态类，以及实际绘制颜色。灰色图标不计为高亮星；同一个星位的背景层与高亮层去重，被零宽裁切隐藏的层不计入评分。当前颜色辅助识别覆盖PDD给定样本的红色／灰色，未知绘制方式、半星、非法数值或相互冲突的证据都会停止，不能据预期星级反推实际值。
 
-弹框加载和选择原因后的重绘先等待匹配内容连续稳定300ms，默认最多等待6秒；稳定窗口也在内容、星级或读取依据变化时重置。正文保持全文严格相等，尾部空白／换行不放宽。填写后和提交前重新核验，真实不匹配仍阻止提交。
+弹框加载和选择原因后的重绘先等待匹配内容连续稳定300ms，单步等待受自动等待策略约束；稳定窗口也在内容、星级或读取依据变化时重置。正文保持全文严格相等，尾部空白／换行不放宽。填写后和提交前重新核验，真实不匹配仍阻止提交。
 
 遇到弹框核验错误，导出的`batch.error.details`与对应记录的`reportDiagnostics`保存以下本机诊断字段：
 
@@ -141,10 +143,12 @@ UI/UX 与生命周期管理的后续计划见 [TODO.md](TODO.md)；本次严重 
 6. 我愿意退换货，但该同行拒绝，并以差评要挟，谋取不正当利益，影响公平竞争，请严查！
 ```
 
-举报台账与回复台账使用不同键，导出包含本次举报批次、累计计数和完整尝试历史，不覆盖回复历史。未知举报的人工核验接口是异步接口，并持有与批次相同的跨标签页运行锁：
+举报防重台账按条保存在商家后台同源 IndexedDB。提交前先提交“提交中”事务，点击前重新核验页面，随后只回写该条结果。批次详情优先保存在本页内存，结束后尝试保存最近快照。浏览器拒绝保存批次快照时，举报仍可继续，详情可在当前页导出。
+
+第一次运行举报或人工核验时自动迁移合法旧台账。旧评价身份、尝试编号、状态、业务证据、核验历史和实际文案均保留。历史 HTML 诊断快照不迁入新库，需要留档时请在升级前导出。迁移成功后原键只留升级标记，旧脚本会停止举报，请刷新已打开的后台标签页。未知举报的人工核验与批次共用跨标签页运行锁。
 
 ```javascript
-window.PDDEvaluationHelper.readReportJournal(); // 从attempts复制id
+const { attempts } = await window.PDDEvaluationHelper.refreshReportJournal(); // 从尝试记录复制 id
 await window.PDDEvaluationHelper.resolveReportSubmission(
   '从台账复制的attempt id', 'confirmed', '填写平台记录等人工核验依据'
 );
@@ -163,7 +167,7 @@ await window.PDDEvaluationHelper.resolveReportSubmission(
 3. 依次选择4星、5星、未回复；已选项跳过，不反复切换。
 4. 填写指定商品ID，或清空残留商品ID。若订单号、关键词等其他可编辑输入仍有残留值，停止并提示清空。
 5. 点击“查询”。必须观察到结果区域变化或加载活动，再等待正文、页码和总数持续稳定800ms。空结果可正常结束；没有完成证据时不会使用旧列表。
-6. 从查询第一页读取第一个尚未检查的评价身份，检查数加1并保存台账。不跨页预采集，不冻结原始前缀。逐条读取当前正文；不符合则跳过，符合则立即打开该记录内的“回复/互动”。遇到该身份的历史未知提交时停止，前面已经确认的回复保留。
+6. 从查询第一页读取第一个尚未检查的评价身份，检查数加1并保存台账。不跨页预采集，不冻结原始前缀。逐条读取当前正文；不符合则跳过，符合则立即打开该记录内的“回复/互动”。遇到历史待核验身份时跳过该条，继续检查其他评价。
 7. 打开弹框和提交前只在当前页重新核对订单号、商品ID、评价时间和原文，避免将已变化的记录当作原评价。已检查身份在本批次中只计一次；历史已确认回复跳过发送。
 8. 在唯一“快捷回复”弹框内通过原生输入setter及`input`、`change`事件填写统一文案。核对精确输入值、可用按钮、查询条件和评价身份。
 9. 在本机台账写入`submitting`后只点击一次“回复”。收到本次新成功提示且弹框关闭，或对应身份下出现完整回复正文，才保存`confirmed`。
@@ -201,7 +205,7 @@ await window.PDDEvaluationHelper.resolveReportSubmission(
 
 ## 本机台账和提交恢复
 
-本批已检查记录、计数与逐条结果保存在当前标签页的`sessionStorage`；提交状态另外保存在该商家后台origin的`localStorage`。后者供刷新和其他同源标签页读取，已经确认的身份会跳过发送。未知提交按订单号、商品ID、评价时间匹配：逐条遇到该身份时停止，保留前面已经成功的回复；其他店铺或其他订单的未知台账不会按店铺名封锁当前批次。批次还使用Web Locks避免脚本在多个同源标签页中同时提交。
+回复与举报的防重记录分别在 IndexedDB 按条保存。在发出提交前先持久登记，已经确认或结果未知的身份会跳过。进度和诊断保留在本页内存，批次结束时尝试保存 `sessionStorage` 快照。两种模式的人工核验和提交共用同源跨标签页锁。
 
 兼容读取旧版含店铺名的四字段key，按旧条目的订单号、商品ID、评价时间继续去重和核验。旧条目、成功证据及人工核验历史保留，无需清空台账，也不会因去掉店铺校验而自动重发旧记录。
 
@@ -224,14 +228,14 @@ await window.PDDEvaluationHelper.resolveReportSubmission(
 window.PDDEvaluationHelper.readSubmissionJournal();
 
 // 人工确认为已回复：
-window.PDDEvaluationHelper.resolveSubmission(
+await window.PDDEvaluationHelper.resolveSubmission(
   '从台账复制的完整key',
   'confirmed',
   '填写人工核验依据'
 );
 
 // 人工确认为未回复：
-window.PDDEvaluationHelper.resolveSubmission(
+await window.PDDEvaluationHelper.resolveSubmission(
   '从台账复制的完整key',
   'not_replied_user_verified',
   '填写人工核验依据'
@@ -257,6 +261,7 @@ window.PDDEvaluationHelper.resolveSubmission(
 | `Results` | 查询完成、稳定判据、翻页和当前页未检查身份读取 |
 | `Replies` | 精确填文、单次提交、明确成功证据、未知结果停止 |
 | `Rating` | 评分值、满星状态、实际绘制颜色、裁切层及读取诊断 |
+| `ReportEntry` | 举报入口／已处理状态的统一识别、操作区兼容定位、有限等待与入口诊断 |
 | `ReportDOM` | 举报星级、记录核对、受理状态、提交诊断、原因选择和举报弹框定位 |
 | `ReportLedger` | 举报独立台账、累计计数、持锁人工核验及当前页状态恢复 |
 | `Reports` / `ReportWorkflow` | 单次举报提交、成功确认、按星级遍历和成功目标 |
@@ -269,9 +274,11 @@ window.PDDEvaluationHelper.resolveSubmission(
 - “回复/互动”兼容半角`/`与全角`／`，仍限制在对应身份分组内。
 - 去除强制店铺识别和店铺名称一致性校验；历史页头结构仅用于尝试读取台账备注，缺失或不唯一时留空。
 - 成功提示同时观察节点添加和文本变化，清除上一条提示后再开始本次提交。
-- 举报入口限定在记录分组中的`[data-tracking-click-viewid="report"] a`；弹框以标题、正文和星级复核。原因通过`#reportType`与`bad_peer_reviews`定位，说明框用`#describesNegativeReview`，提交按钮用`new_confirm_report_btn`，避免使用页面序号和长`nth-child`链。
+- 举报入口优先使用记录分组中的`[data-tracking-click-viewid="report"] a`；也支持同一身份行、由查看订单／回复互动确认的操作单元格内精确“举报”控件，并让受理状态核验共享相同识别。弹框以标题、正文和星级复核。原因通过`#reportType`与`bad_peer_reviews`定位，说明框用`#describesNegativeReview`，提交按钮用`new_confirm_report_btn`，避免使用页面序号和长`nth-child`链。
 
 无唯一目标、评价身份不完整、查询条件变更、意外互动详情、已有回复草稿、输入未被组件接受或持久化失败，都停止操作。
+
+同一身份内的举报入口缺失、禁用、歧义或状态冲突会先进行有限等待。明确未提交且页面与身份可核验时，隔离该条并继续。
 
 真实页面DOM变化后，优先调整`Config.selectors`或`ReviewDOM`相应函数；不能通过取第一个目标、全页按钮序号或放宽正文匹配规避核验。
 
@@ -299,10 +306,11 @@ window.PDDEvaluationHelper.cancel();          // 与急停按钮相同，同步�
 await window.PDDEvaluationHelper.startReportBatch({ n: 2, goodsId: '123456789012' });
 await window.PDDEvaluationHelper.oneClickReportRun({ n: 2 });
 window.PDDEvaluationHelper.readReportBatch();
-window.PDDEvaluationHelper.readReportJournal();
-await window.PDDEvaluationHelper.startOneStarReportBatch({ n: 2 }); // 仅1星，正文不限
+await window.PDDEvaluationHelper.refreshReportJournal(); // 强制读取最新举报台账
+window.PDDEvaluationHelper.readReportJournal();          // 同步读取本页已载入的台账
+await window.PDDEvaluationHelper.startUnconditionalReportBatch({ n: 2 }); // 按1至3星，正文不限
 window.PDDEvaluationHelper.readReportStats(); // 累计确认和待核验，无每日额度
-window.PDDEvaluationHelper.exportReportLedger();
+await window.PDDEvaluationHelper.exportReportLedger();
 window.PDDEvaluationHelper.readTemplates();
 window.PDDEvaluationHelper.saveTemplate('reply', '感谢您的支持，我们会继续努力。');
 window.PDDEvaluationHelper.saveTemplate('report', '平台审核组：请根据实际订单和相关凭证核实本条评价情况，谢谢。');
@@ -319,24 +327,24 @@ window.PDDEvaluationHelper.saveTemplate('report', '平台审核组：请根据�
 | `@updateURL` | [pdd-evaluation-filter.meta.js](https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.meta.js) |
 | `@downloadURL` | [pdd-evaluation-filter.user.js](https://raw.githubusercontent.com/zwl325/pdd-evaluation-helper/main/pdd-evaluation-filter.user.js) |
 
-检查周期由Tampermonkey设置决定。旧版2026-10-12尚无更新源，需要通过安装链接更新一次；后续已配置更新源的版本可在原脚本上执行“检查更新”，再刷新已打开的PDD后台页面，面板版本显示`2026-10-16.1`即可确认当前页面已加载本版。
+从 GitHub 安装的正式版 `v2026-10-12.1` 至 `v2026-10-16.1`，包括 Release 的脚本附件，都可在原脚本上点击“检查更新”。如果扩展弹出更新确认，点击“更新”即可原位替换。扩展的自动检查周期由 Tampermonkey 设置决定。更新后刷新已打开的后台页面，确认面板显示 `2026-12-02.1 · 公开版`。
 
-本版按需求把版本加入`@name`。若手动打开安装链接后Tampermonkey提示新增另一个脚本，请先停用旧副本，或在原脚本编辑器中替换代码；确保只有一个副本启用，避免两个实例同时运行。仅保持命名空间不作为手动安装一定原位更新的保证。
+如果旧副本使用本机 `127.0.0.1` 更新源或没有更新地址，先在 Tampermonkey 停用旧脚本，再使用上方公开安装链接。确认列表只启用了一个项目副本。继续使用原浏览器配置和站点存储可保留已有文案与台账。
 
 ## 版本管理与发布
 
-使用日期式版本 **`YYYY-MM-DD.N`**：日期取发布当天，同一天从`.1`开始递增；例如本次为`2026-10-16.1`，当天后续发布为`2026-10-16.2`，次日首次发布为`2026-10-17.1`。沿用已有日期式版本序列，避免切换到较小的新版本号影响更新比较。Tampermonkey官方文档说明`@version`用于更新检查，每次更新都应递增，并给出了日期式版本示例。
+使用日期式版本 **`YYYY-MM-DD.N`**：日期取发布当天，同一天从`.1`开始递增；例如 `2026-12-02.1`，当天后续发布为 `2026-12-02.2`。沿用已有日期式版本序列，避免切换到较小的新版本号影响更新比较。Tampermonkey官方文档说明`@version`用于更新检查，每次更新都应递增，并给出了日期式版本示例。
 
 `@version`是唯一版本来源。不要手动分别维护名称、运行时版本与元数据；执行升版命令后，工具同时生成：
 
-- 主脚本的`@name`：`PDD评价筛选助手 v<版本>`。
+- 主脚本的固定 `@name` 为 `PDD评价筛选助手`。
 - 主脚本的`@version`和`Config.version`。
 - 用于更新检查的轻量`pdd-evaluation-filter.meta.js`。
 
 例如下次同日发布，运行以下命令；其他日期替换成当次发布版本：
 
 ```text
-node scripts/sync-metadata.cjs --version 2026-10-16.2
+node scripts/sync-metadata.cjs --version 2026-12-02.2
 node scripts/sync-metadata.cjs --check
 node tests/metadata.spec.cjs
 node --check pdd-evaluation-filter.user.js
@@ -355,14 +363,21 @@ node tests/record-time.spec.cjs
 node tests/report-acceptance.spec.cjs
 node tests/report-final-status.spec.cjs
 node tests/report-counter-templates.spec.cjs
+node tests/report-three-page-stop.spec.cjs
+node tests/report-reason-limit.spec.cjs
 node tests/pagination.spec.cjs
+node tests/query-response.spec.cjs
+node tests/document-start.spec.cjs
+node tests/recovery.spec.cjs
 ```
 
-检查通过后更新[CHANGELOG.md](CHANGELOG.md)，使用`git`提交并推送到`main`；以同一提交创建`v<@version>`标签和GitHub Release，附上主脚本与元数据文件及发布说明。已发布标签和版本不覆盖，修正需要新版本。GitHub Actions检查语法、名称/版本/元数据一致性及10项版本工具测试；浏览器流程测试在本机运行。
+更新 [CHANGELOG.md](CHANGELOG.md)，在发布分支开 PR。合入 `main` 即启用公开更新源，因此先在隔离浏览器验证旧正式版更新、内部版手动迁移及台账兼容。合入后，从固定地址回读两个文件的版本和哈希，再用对应提交创建 `v<@version>` 标签和 GitHub Release，上传同一提交的主脚本和元数据。修正版使用递增版本号。
+
+GitHub Actions 检查语法、公开更新头、版本工具、本地更新服务和查询观察器。浏览器套件使用合成页面，单独运行。内部更新工具保留在 `scripts/`，只用于独立的 `test/slow-pc-startup` 检出和匹配的内部脚本。内部检出使用 `internal-update.json`，样例配置为 `internal-update.example.json`。公开检出直接使用固定 GitHub 地址。
 
 ## 验证边界
 
-测试记录见`TEST-RESULTS.md`。两个HTML夹具都使用合成店铺与订单，测试拦截全部网络请求，没有访问真实PDD服务或提交真实评价。批次用例缩短结果稳定时间与失败超时以提高测试效率，生产脚本使用800ms结果稳定窗口、15秒结果/提交超时和300ms输入状态稳定窗口。
+测试记录见`TEST-RESULTS.md`。HTML 夹具使用合成店铺与订单。浏览器用例拦截商家页面和请求；部分用例缩短等待时间。生产默认结果稳定窗口为 800 毫秒，查询和提交等待基准分别为 45 秒和 30 秒，输入稳定窗口为 300 毫秒。
 
 尚未在真实PDD页面验收本次完整批次。`element.click()`是合成事件，受控输入、评价列表、分页结构和成功提示仍需现场确认。店铺名称和页头结构不再是兼容前提；各店铺的实际评价DOM仍须符合本脚本定位规则。列表DOM稳定是DOM层完成证据，不等于网络事务完成保证；页面没有可读完成证据时脚本停止。
 
